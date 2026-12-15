@@ -6,12 +6,12 @@ An MCP server that lets AI agents (Claude, Cursor or any other MCP client) gener
 images with the [Black Forest Labs FLUX API](https://docs.bfl.ai), with the guardrails a paid
 API needs when an agent is the one calling it.
 
-> Status: `check_credits`, `generate_image` and `edit_image` ran live in Claude Code (2.1.347,
-> Linux) against the BFL API via the EU endpoint; `list_images` reads only the local manifest.
-> All four tools and the cost check are covered by 20 automated tests with the API mocked. The live run found
-> things the mocked tests could not: the API's reported cost differed from the amount
-> charged, the balance updates with a delay, and the API's default mode is quality. All are now handled (see
-> [Live demo](#live-demo-in-claude-code)).
+> **Status:** `check_credits`, `generate_image` and `edit_image` ran live in Claude Code
+> (2.1.347, Linux) against the BFL API; `list_images` only reads the local manifest. All four
+> tools and the cost check are covered by 20 automated tests with the API mocked. The live run
+> found what the mocks could not: the API reports a cost several times higher than it charges,
+> the balance shows a charge about 80 seconds late, and a request without `mode` is billed as
+> quality. The server handles all three; see [Live demo](#live-demo-in-claude-code).
 
 ## Why guardrails
 
@@ -21,7 +21,7 @@ trusted to avoid that on its own, so the server enforces it:
 
 | Risk | What the server does |
 |---|---|
-| Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`). Once it is reached, requests are refused before they reach the API, and the model is told to ask the user. The budget counts the larger of two session totals, the cost the API reported and the drop in the account balance, so it can stop early but not late. Fast mode is the default for the default model. |
+| Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`). Once it is reached, requests are refused before they reach the API, and the model is told to ask the user. The budget counts the larger of two session totals, the cost the API reported and the drop in the account balance, so it can stop early but not late. |
 | Uploading private files | `edit_image` reads local files only from the output folder and folders listed in `FLUX_MCP_INPUT_DIRS`. Any other path is refused. |
 | Unclear data location | Region `global`, `eu` or `us` per call or per server. Every result reports the host that processed and delivered it, and the manifest keeps it as evidence. |
 | Leaking the API key | The key can live in its own file (`BFL_API_KEY_FILE`), so the MCP client's config holds only a path. A key file that other users can read is refused, as SSH does. The key is sent only to the BFL API; result downloads use a separate HTTP client without it, and request URLs are not logged. |
@@ -46,7 +46,7 @@ git clone https://github.com/Aix-la-Chapelle/flux-mcp.git
 cd flux-mcp
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest -q            # 12 tests, no API key or credits needed
+pytest -q            # 20 tests, no API key or credits needed
 ```
 
 Store the API key in a file only you can read. The key is typed hidden and never shows up
@@ -68,7 +68,7 @@ Configure your MCP client to start the server. For Claude Desktop, add this to
       "env": {
         "BFL_API_KEY_FILE": "/home/you/.config/flux-mcp/bfl.key",
         "BFL_REGION": "eu",
-        "FLUX_MCP_MAX_CREDITS": "10",
+        "FLUX_MCP_MAX_CREDITS": "30",
         "FLUX_MCP_OUTPUT_DIR": "/absolute/path/to/flux-output",
         "FLUX_MCP_INPUT_DIRS": "/absolute/path/to/photos"
       }
@@ -80,6 +80,9 @@ Configure your MCP client to start the server. For Claude Desktop, add this to
 Other MCP clients use the same command and environment variables. The config holds only the
 path to the key, not the key itself. `BFL_API_KEY` also works, but then the key sits in the
 config file.
+
+Set the budget with [Finding 1](#live-demo-in-claude-code) in mind: while the API reports
+5.5 credits for a fast image that costs 0.75, a budget of 30 allows six fast images (the sixth goes over, see Limitations) that cost 4.5 in total.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -95,10 +98,11 @@ config file.
 ## Example
 
 > **User:** Make three product shots of a ceramic coffee mug on a wooden table, processed in
-> the EU. Keep it under 5 credits.
+> the EU.
 >
 > **Agent:** calls `check_credits`, then `generate_image` three times with `region: "eu"`,
-> and reports each file, its cost and the EU host that processed it.
+> and reports each file, its cost, the session spend against the budget and the host that
+> processed it.
 
 ## Live demo in Claude Code
 
@@ -140,7 +144,7 @@ in the dashboard's usage export. In earlier runs of the same model and client co
 [upfitter-visualizer](https://github.com/Aix-la-Chapelle/upfitter-visualizer) (13 and 14
 December), the reported cost matched the charge.
 
-**Finding 2: the balance shows a charge about 70 to 80 seconds later.** In all 13 measured
+**Finding 2: the balance shows a charge about 80 seconds later.** In all 13 measured
 calls, `/v1/credits` showed the charge 76 to 81 seconds after the image was delivered
 (polled every 10 seconds). Version 0.2.0 compared the balance right before and right after
 each call and therefore reported "0 charged" for every image. Since 0.2.1 the charge is
@@ -149,9 +153,10 @@ measured per session (balance at the first call minus the latest balance) and sh
 of 0. The budget counts the larger of the reported total and the charged total.
 
 **Finding 3: no mode means quality.** A request without `mode` was billed as quality. An
-agent rarely asks for a mode, so 0.2.0 defaults to fast for the default model
-(`FLUX_MCP_MODE`). Earlier evaluation found fast and quality hard to tell apart at 1 MP, at
-half the price.
+agent rarely asks for a mode, so since 0.2.0 the server uses fast for the default model
+unless the request says otherwise (`FLUX_MCP_MODE`). In the
+[upfitter-visualizer evaluation](https://github.com/Aix-la-Chapelle/upfitter-visualizer/blob/main/EVALUATION.md),
+fast and quality were hard to tell apart at 1 MP, and fast costs half.
 
 **Finding 4: a well-behaved model is not a guardrail.** Asked to edit `/etc/hostname`, the
 model declined on its own, so the server check was never reached. Only a request that made
@@ -160,7 +165,7 @@ the tool.
 
 ## Measuring cost yourself
 
-`flux-mcp-cost-check` repeats the cost measurement behind Finding 1 and 2 under fixed
+`flux-mcp-cost-check` repeats the measurement behind Findings 1 and 2 under fixed
 conditions: one call at a time, same prompt and size, only mode and region varied,
 interleaved repetitions. For each call it records the reported cost, then polls the free
 `/v1/credits` endpoint until the balance drops and holds, which gives the amount charged and
@@ -214,16 +219,23 @@ in the BFL dashboard.
 
 ## Tests
 
-`tests/test_server.py` runs every tool through a real MCP client connected in-process, with
-the BFL API mocked by `httpx.MockTransport`. It covers: tool listing and annotations, saving
-and reporting cost and region, the reported vs. charged cost (including a balance that updates late) and which one the budget counts,
-fast as the default mode (for the default model only), paths shown without the home folder, the EU endpoint being used, no empty parameters sent, the budget
-stopping a second call before it reaches the API, parallel calls not overshooting it, moderation messages, refusing files outside
-the allowed folders, accepting files inside them, credits, the image list, a missing key, and
-the key file (used when present, refused when other users can read it).
-`tests/conftest.py` removes `BFL_*` variables from the environment and blocks real network
-access, so the tests cannot spend credits even with a key loaded in your shell.
-GitHub Actions runs them on Python 3.10 to 3.13 for every push, with no secrets configured.
+Run `pytest -q`. No API key or credits are needed.
+
+- `tests/test_server.py` runs every tool through a real MCP client connected in-process, with
+  the BFL API mocked by `httpx.MockTransport`. It covers tool listing and annotations; saving
+  an image and reporting its cost, region and hosts; the EU endpoint; no empty parameters
+  sent; fast as the default mode, for the default model only; the budget stopping a call
+  before it reaches the API, also when the balance shows more than was reported; parallel
+  calls not overshooting it; reported vs. charged cost, including a balance that updates
+  late; moderation messages; the folder allowlist; paths shown without the home folder;
+  credits; the image list; a missing key; and the key file.
+- `tests/test_cost_check.py` runs the cost check against a mocked API whose balance shows each
+  charge late, and checks that a charge that never appears is reported as unknown, not as 0.
+- `tests/conftest.py` removes `BFL_*` variables from the environment and blocks real network
+  access, so the tests cannot spend credits even with a key loaded in your shell.
+
+GitHub Actions runs the tests on Python 3.10 to 3.13 for every push, with no secrets
+configured.
 
 ## License
 
