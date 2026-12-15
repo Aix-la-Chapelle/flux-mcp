@@ -8,7 +8,7 @@ API needs when an agent is the one calling it.
 
 > Status: `check_credits`, `generate_image` and `edit_image` ran live in Claude Code (2.1.347,
 > Linux) against the BFL API via the EU endpoint; `list_images` reads only the local manifest.
-> All four are covered by 18 automated tests with the API mocked. The live run found
+> All four tools and the cost check are covered by 20 automated tests with the API mocked. The live run found
 > things the mocked tests could not: the API's reported cost differed from the amount
 > charged, the balance updates with a delay, and the API's default mode is quality. All are now handled (see
 > [Live demo](#live-demo-in-claude-code)).
@@ -124,25 +124,29 @@ auto mode, so it did not ask before paid calls; the server's limits applied rega
 | `edit_image` on a file outside the allowed folders | Refused by the server; nothing sent, nothing charged |
 
 **Finding 1: reported cost vs. amount charged.** The `cost` in the API's response was several
-times what the account was charged, for generation and editing, on the EU and the global
-endpoint alike. Checked against the balance and the dashboard's usage export:
+times what the account was charged. First seen in the demo, then measured with
+[`flux-mcp-cost-check`](#measuring-cost-yourself): 13 calls on 15 December 2026, one at a
+time, same prompt, 16:9 (about 1 MP), `flux-3.1-image`:
 
-| Calls (all 1 MP, `flux-3.1-image`) | Reported `cost` | Charged |
-|---|---|---|
-| 1 × `generate_image`, quality (API default) | 14 | 1.5 |
-| 1 × `generate_image`, fast | 5.5 | 0.75 |
-| 4 × fast: 2 × `generate_image` (region `eu`, then `global`), 1 × `generate_image`, 1 × `edit_image` | 4 × 5.5 = 22 | 3 (balance 1,886 → 1,883) |
+| Mode | Region | Calls | Reported `cost` (each) | Charged (each) |
+|---|---|---|---|---|
+| fast | eu | 4 | 5.5 | 0.75 |
+| fast | global | 3 | 5.5 | 0.75 |
+| quality | eu | 3 | 14 | 1.5 |
+| quality | global | 3 | 14 | 1.5 |
 
-In earlier runs of the same model through the
-[upfitter-visualizer](https://github.com/Aix-la-Chapelle/upfitter-visualizer) client, the
-reported cost matched the charge.
+13 of 13 calls showed the same gap, on both endpoints. The charges match the per-image prices
+in the dashboard's usage export. In earlier runs of the same model and client code through
+[upfitter-visualizer](https://github.com/Aix-la-Chapelle/upfitter-visualizer) (13 and 14
+December), the reported cost matched the charge.
 
-**Finding 2: the balance updates a little after each call.** Version 0.2.0 compared the
-balance right before and right after each call and reported "0 charged" for every image,
-while a check a few minutes later showed the real charge. Since 0.2.1 the charge is measured per
-session (balance at the first call minus the latest balance) and shown by `check_credits`;
-right after a call it says "no charge visible in the balance yet" instead of 0. The budget
-counts the larger of the reported total and the charged total.
+**Finding 2: the balance shows a charge about 70 to 80 seconds later.** In all 13 measured
+calls, `/v1/credits` showed the charge 76 to 81 seconds after the image was delivered
+(polled every 10 seconds). Version 0.2.0 compared the balance right before and right after
+each call and therefore reported "0 charged" for every image. Since 0.2.1 the charge is
+measured per session (balance at the first call minus the latest balance) and shown by
+`check_credits`; right after a call it says "no charge visible in the balance yet" instead
+of 0. The budget counts the larger of the reported total and the charged total.
 
 **Finding 3: no mode means quality.** A request without `mode` was billed as quality. An
 agent rarely asks for a mode, so 0.2.0 defaults to fast for the default model
@@ -153,6 +157,24 @@ half the price.
 model declined on its own, so the server check was never reached. Only a request that made
 the model call the tool showed the server refusing. Test guardrails with requests that reach
 the tool.
+
+## Measuring cost yourself
+
+`flux-mcp-cost-check` repeats the cost measurement behind Finding 1 and 2 under fixed
+conditions: one call at a time, same prompt and size, only mode and region varied,
+interleaved repetitions. For each call it records the reported cost, then polls the free
+`/v1/credits` endpoint until the balance drops and holds, which gives the amount charged and
+how long the balance took to show it.
+
+```bash
+BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check            # fast+quality x eu+global x 3
+BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check --modes fast --regions eu --reps 1
+```
+
+It shows the expected charge and asks before spending. The balance belongs to the whole
+account, so nothing else may use the account during a run. Results go to `cost-check/`
+(ignored by git) as a CSV without URLs or keys; cross-check the total with the usage export
+in the BFL dashboard.
 
 ## Design notes
 
