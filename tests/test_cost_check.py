@@ -38,7 +38,8 @@ class LateBalanceAPI:
             return httpx.Response(200, json={"id": f"t{len(self.bodies)}", "cost": self.REPORTED[body["mode"]],
                                              "polling_url": "https://api.eu9.bfl.ai/v1/get_result?id=x"})
         if path == "/v1/get_result":
-            return httpx.Response(200, json={"status": "Ready", "result": {"sample": "https://delivery.eu9.bfl.ai/r.jpg"}})
+            return httpx.Response(200, json={"id": "x", "status": "Ready", "cost": 0.75 if self.bodies[-1]["mode"] == "fast" else 1.5,
+                                             "result": {"sample": "https://delivery.eu9.bfl.ai/r.jpg"}})
         if path == "/r.jpg":
             return httpx.Response(200, content=JPEG)
         return httpx.Response(404)
@@ -52,12 +53,13 @@ def test_measures_reported_vs_charged_and_the_delay():
     rows = run(factory, ["fast", "quality"], ["eu", "global"], 2, poll=10, max_wait=120,
                sleep=sleep, now=lambda: clock[0], log=lambda _: None)
     assert len(rows) == 8
-    assert {(r.mode, r.reported_cost, r.charged) for r in rows} == {("fast", 5.5, 0.75), ("quality", 14.0, 1.5)}
+    assert {(r.mode, r.reported_cost, r.settled_cost, r.charged) for r in rows} == {
+        ("fast", 5.5, 0.75, 0.75), ("quality", 14.0, 1.5, 1.5)}
     assert all(r.seconds_to_charge == 30 for r in rows)  # third poll at 10 s intervals
     assert [b["mode"] for b in api.bodies[:4]] == ["fast", "fast", "quality", "quality"]  # interleaved
-    assert all(b["aspect_ratio"] == "16:9" for b in api.bodies)
+    assert all(b["aspect_ratio"] == "16:9" and b["resolution"] == "1MP" for b in api.bodies)
     text = summary(rows)
-    assert "reported 78 credits, charged 9 credits over 8 calls" in text
+    assert "total over 8 calls: submit 78 credits, settled 9 (8 of 8 calls returned one), charged 9 credits" in text
 
 
 def test_timeout_is_reported_not_guessed():
@@ -67,3 +69,13 @@ def test_timeout_is_reported_not_guessed():
     factory = lambda region: bfl.BFLClient("k", region=region, transport=httpx.MockTransport(api), sleep=lambda _: None)
     rows = run(factory, ["fast"], ["eu"], 1, poll=10, max_wait=30, sleep=sleep, now=lambda: clock[0], log=lambda _: None)
     assert rows[0].charged is None and rows[0].seconds_to_charge is None
+
+
+def test_auto_resolution_sends_no_resolution():
+    api = LateBalanceAPI(lag=1)
+    clock = [0.0]
+    sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+    factory = lambda region: bfl.BFLClient("k", region=region, transport=httpx.MockTransport(api), sleep=lambda _: None)
+    rows = run(factory, ["fast"], ["global"], 1, resolution="auto", poll=10, max_wait=60,
+               sleep=sleep, now=lambda: clock[0], log=lambda _: None)
+    assert "resolution" not in api.bodies[0] and rows[0].resolution == "auto"

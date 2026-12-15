@@ -24,9 +24,9 @@ log = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "https://api.bfl.ai"
 DEFAULT_MODEL = "flux-3.1-image"
 
-# Where requests are processed (per BFL's integration guidelines):
+# Regional endpoints (per BFL's integration guide):
 #   global: any region, automatic failover (default)
-#   eu:     EU regions only, for EU data-residency / GDPR needs
+#   eu:     multi-cluster routing limited to EU regions, for models hosted there
 #   us:     US regions only
 REGIONS = {
     "global": "https://api.bfl.ai",
@@ -34,10 +34,21 @@ REGIONS = {
     "us": "https://api.us.bfl.ai",
 }
 
-# Transient errors worth retrying: rate limit, server errors, maintenance.
+# Models the integration guide says are NOT yet hosted in EU/EEA regions (checked 15 Dec 2026).
+# For EU/EEA-only processing it points to EU-hosted models such as FLUX 3 or FLUX.2.
+NOT_EU_HOSTED = {"flux-3.1-image", "flux-3.1-video"}
+
+# Transient errors worth retrying on reads: rate limit, server errors, maintenance.
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+# A paid submit is retried only when the request cannot have been accepted:
+# rate limited (429) or no connection made. A read timeout or a 5xx after sending
+# may mean the task was accepted and charged, so it is not retried.
+SAFE_SUBMIT_STATUS = {429}
+SAFE_SUBMIT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 MODERATED = {"Request Moderated", "Content Moderated"}
-FAILED = {"Error", "Failed", "Task not found"}
+FAILED = {"Error", "Failed", "Task not found", "No Card Generated"}
+# The API key is only sent to these hosts, even if a response names another host.
+TRUSTED_SUFFIX = ".bfl.ai"
 
 
 class BFLError(Exception):
@@ -60,6 +71,10 @@ class TaskFailedError(BFLError):
     """The task finished with an error or no longer exists."""
 
 
+class SubmitUncertainError(BFLError):
+    """A submit failed in a way that may still have created (and charged) a task."""
+
+
 class PollTimeoutError(BFLError):
     """The task did not become Ready within the poll timeout."""
 
@@ -78,7 +93,8 @@ class GenerationResult:
     task_id: str
     image_url: str
     image_bytes: bytes = field(repr=False)
-    cost: float | None = None
+    cost: float | None = None  # from the submit response
+    settled_cost: float | None = None  # from get_result, when the API includes it
     input_mp: float | None = None
     output_mp: float | None = None
     seconds: float = 0.0
@@ -134,6 +150,7 @@ class BFLClient:
             self.region = region
             base_url = REGIONS[region]
         self.base_url = base_url
+        self._own_host = httpx.URL(base_url).host
         # Authenticated client: only for BFL API calls (submit + polling).
         self._api = httpx.Client(
             base_url=base_url,
@@ -167,22 +184,44 @@ class BFLClient:
         log.info("retrying in %.1fs (attempt %d)", delay, attempt + 1)
         self._sleep(delay)
 
-    def _send(self, client: httpx.Client, method: str, url: str, **kw: Any) -> httpx.Response:
+    def _send(self, client: httpx.Client, method: str, url: str, *, paid: bool = False,
+              **kw: Any) -> httpx.Response:
+        """Send with retries. For a paid submit, retry only what cannot have created a task."""
+        retry_status = SAFE_SUBMIT_STATUS if paid else RETRYABLE_STATUS
         for attempt in range(self.max_retries + 1):
             last = attempt == self.max_retries
             try:
                 resp = client.request(method, url, **kw)
             except httpx.TransportError as exc:
+                if paid and not isinstance(exc, SAFE_SUBMIT_ERRORS):
+                    raise SubmitUncertainError(
+                        f"network error after sending ({exc.__class__.__name__}); the task may have been "
+                        "created and charged. Check the dashboard before retrying."
+                    ) from exc
                 if last:
                     raise BFLError(f"network error: {exc}") from exc
                 self._backoff(attempt, None)
                 continue
-            if resp.status_code in RETRYABLE_STATUS and not last:
+            if resp.status_code in retry_status and not last:
                 self._backoff(attempt, resp.headers.get("retry-after"))
                 continue
+            if paid and resp.status_code >= 500:
+                raise SubmitUncertainError(
+                    f"{resp.status_code} from the API after sending; the task may have been created "
+                    "and charged. Check the dashboard before retrying."
+                )
             _raise_for_status(resp)
             return resp
         raise AssertionError("unreachable")
+
+    def _check_trusted(self, url: str) -> None:
+        """Refuse to send the API key anywhere but BFL (or the configured base URL)."""
+        u = httpx.URL(url)
+        host = u.host
+        if u.scheme != "https" and host != self._own_host:
+            raise BFLError(f"refusing to send the API key over {u.scheme}: {host}")
+        if not (host == self._own_host or host == "bfl.ai" or host.endswith(TRUSTED_SUFFIX)):
+            raise BFLError(f"refusing to send the API key to {host}: not a BFL host")
 
     # -- public API --------------------------------------------------------
     def submit(self, prompt: str, *, images: Iterable[str | Path] | None = None, **params: Any) -> dict:
@@ -194,7 +233,7 @@ class BFLClient:
         body.update({k: v for k, v in params.items() if v is not None})
         if images:
             body["images"] = [encode_image(i) for i in images]
-        resp = self._send(self._api, "POST", f"/v1/{self.model}", json=body)
+        resp = self._send(self._api, "POST", f"/v1/{self.model}", paid=True, json=body)
         task = resp.json()
         log.info("submitted task %s (cost=%s)", task.get("id"), task.get("cost"))
         return task
@@ -203,6 +242,7 @@ class BFLClient:
         """Poll until Ready. Always use the polling_url the API returned: it can
         point to a different (regional) host than the one you submitted to."""
         url = task["polling_url"]
+        self._check_trusted(url)
         deadline = time.monotonic() + self.poll_timeout
         while True:
             data = self._send(self._api, "GET", url).json()
@@ -233,24 +273,35 @@ class BFLClient:
         out_path: str | Path | None = None,
         **params: Any,
     ) -> GenerationResult:
-        """Submit, wait and download in one call. Pass images=[...] to edit."""
+        """Submit, wait and download in one call. Pass images=[...] to edit.
+
+        If anything fails after the submit, the raised error carries the submit
+        response as `.task`, so a caller can still account for the cost.
+        """
         start = time.monotonic()
         task = self.submit(prompt, images=images, **params)
-        data = self.wait(task)
-        url = (data.get("result") or {}).get("sample")
-        if not url:
-            raise TaskFailedError(f"task {task.get('id')} is Ready but has no result URL")
-        image = self.download(url)  # right away: the signed URL expires
+        try:
+            data = self.wait(task)
+            url = (data.get("result") or {}).get("sample")
+            if not url:
+                raise TaskFailedError(f"task {task.get('id')} is Ready but has no result URL")
+            image = self.download(url)  # right away: the signed URL expires
+        except (BFLError, httpx.HTTPError) as exc:
+            exc.task = task  # type: ignore[attr-defined]
+            raise
         saved = None
         if out_path:
             saved = Path(out_path)
             saved.parent.mkdir(parents=True, exist_ok=True)
-            saved.write_bytes(image)
+            partial = saved.with_name(saved.name + ".part")
+            partial.write_bytes(image)
+            partial.replace(saved)  # atomic: a crash never leaves a truncated file that a rerun would skip
         return GenerationResult(
             task_id=task["id"],
             image_url=url,
             image_bytes=image,
             cost=task.get("cost"),
+            settled_cost=data.get("cost"),
             input_mp=task.get("input_mp"),
             output_mp=task.get("output_mp"),
             seconds=round(time.monotonic() - start, 2),

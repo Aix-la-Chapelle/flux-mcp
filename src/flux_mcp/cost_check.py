@@ -1,17 +1,20 @@
-"""Measure what the BFL API reports as cost against what the account is charged.
+"""Compare the cost figures the BFL API returns with what the account is charged.
 
 Run:  flux-mcp-cost-check                      (defaults: fast+quality x eu+global x 3)
       flux-mcp-cost-check --modes fast --regions eu --reps 2
 
-For every call it records the cost in the submit response, then polls the free
-/v1/credits endpoint until the balance drops and stays put. That gives the amount
-charged and how long the balance took to show it.
+For every call it records the cost in the submit response and the settled cost in
+get_result (when the API includes it), then polls the free /v1/credits endpoint until
+the balance drops and stays put. That gives the amount charged and how long the balance
+took to show it (to within the poll interval).
 
 Method, so the numbers can be trusted:
 - One call at a time, and the next call starts only after the previous charge has
   settled in the balance. The balance belongs to the whole account, so nothing else
   may use the account during a run.
-- Same prompt, size (16:9, about 1 MP) and model for every call; only mode and region vary.
+- Same prompt, aspect ratio (16:9), resolution (1MP unless --resolution says otherwise; "auto"
+  leaves it to the API) and model for every call; only mode and region vary. The model
+  version is the API's default ("latest").
   Runs are interleaved (rep 1 of every combination, then rep 2, ...) so a change over
   time does not hit one combination only.
 - Results go to a CSV with no URLs and no key. Cross-check the total afterwards with the
@@ -47,11 +50,13 @@ class Row:
     time_utc: str
     mode: str
     region: str
-    reported_cost: float | None
-    charged: float | None
+    resolution: str
+    reported_cost: float | None  # submit response
+    settled_cost: float | None  # get_result, if present
+    charged: float | None  # balance drop
     balance_before: float
     balance_after: float | None
-    seconds_to_charge: float | None  # upper bound: measured at the poll interval
+    seconds_to_charge: float | None  # when the drop was first seen; true delay is up to one poll interval less
     generation_seconds: float
     output_mp: float | None
     processed_by: str | None
@@ -91,7 +96,7 @@ def wait_until_stable(read: Callable[[], float], *, poll: float, sleep: Callable
 
 
 def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list[str], reps: int, *,
-        poll: float = 10.0, max_wait: float = 600.0, out: Callable[[Row], None] = lambda r: None,
+        resolution: str = "1MP", poll: float = 10.0, max_wait: float = 600.0, out: Callable[[Row], None] = lambda r: None,
         sleep: Callable[[float], None] = time.sleep, now: Callable[[], float] = time.monotonic,
         log: Callable[[str], None] = print) -> list[Row]:
     rows: list[Row] = []
@@ -101,23 +106,25 @@ def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list
         for n, (rep, mode, region) in enumerate(product(range(reps), modes, regions), start=1):
             with factory(region) as client:
                 started = now()
-                result = client.generate(PROMPT, mode=mode, aspect_ratio="16:9")
+                size = {} if resolution == "auto" else {"resolution": resolution}
+                result = client.generate(PROMPT, mode=mode, aspect_ratio="16:9", **size)
                 gen_seconds = round(now() - started, 2)
             after, delay = wait_for_charge(reader.credits, balance, poll=poll, max_wait=max_wait,
                                            sleep=sleep, now=now)
             charged = round(balance - after, 4) if after is not None else None
             row = Row(
                 n=n, time_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                mode=mode, region=region, reported_cost=result.cost, charged=charged,
+                mode=mode, region=region, resolution=resolution, reported_cost=result.cost, settled_cost=result.settled_cost,
+                charged=charged,
                 balance_before=balance, balance_after=after, seconds_to_charge=delay,
                 generation_seconds=gen_seconds, output_mp=result.output_mp,
                 processed_by=result.polling_host, task_id=result.task_id,
             )
             rows.append(row)
             out(row)
-            log(f"{n:>2}. {mode:<7} {region:<6} reported {result.cost} · charged "
+            log(f"{n:>2}. {mode:<7} {region:<6} submit {result.cost} · settled {result.settled_cost} · charged "
                 f"{'?' if charged is None else f'{charged:g}'} · balance moved after "
-                f"{'timeout' if delay is None else f'~{delay:g} s'} · {result.polling_host}")
+                f"{'timeout' if delay is None else f'~{delay:g} s'} · {result.output_mp} MP · {result.polling_host}")
             if after is None:
                 log("    the balance did not move within --max-wait; waiting until it is stable before the next call")
                 after = wait_until_stable(reader.credits, poll=poll, sleep=sleep)
@@ -126,17 +133,22 @@ def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list
 
 
 def summary(rows: list[Row]) -> str:
-    lines = ["", "mode     region  calls  reported (each)   charged (each)   seconds until charged (median / max)"]
+    lines = ["", "mode     region  calls  submit cost   settled cost   charged   output MP   seconds until charge seen (median / max)"]
     for mode, region in sorted({(r.mode, r.region) for r in rows}):
         group = [r for r in rows if r.mode == mode and r.region == region]
-        reported = sorted({r.reported_cost for r in group}, key=lambda v: (v is None, v))
-        charged = sorted({r.charged for r in group}, key=lambda v: (v is None, v))
+        def values(attr: str) -> str:
+            return str(sorted({getattr(r, attr) for r in group}, key=lambda v: (v is None, v)))
+
         delays = [r.seconds_to_charge for r in group if r.seconds_to_charge is not None]
         delay = f"{statistics.median(delays):g} / {max(delays):g}" if delays else "n/a"
-        lines.append(f"{mode:<8} {region:<7} {len(group):>5}  {str(reported):<17} {str(charged):<16} {delay}")
+        lines.append(f"{mode:<8} {region:<7} {len(group):>5}  {values('reported_cost'):<13} "
+                     f"{values('settled_cost'):<14} {values('charged'):<9} {values('output_mp'):<11} {delay}")
     rep = sum(r.reported_cost or 0 for r in rows)
+    settled = [r.settled_cost for r in rows if r.settled_cost is not None]
     chg = sum(r.charged or 0 for r in rows)
-    lines.append(f"\ntotal: reported {rep:g} credits, charged {chg:g} credits over {len(rows)} calls")
+    settled_text = f"settled {sum(settled):g} ({len(settled)} of {len(rows)} calls returned one)" if settled else "no settled cost returned"
+    lines.append(f"\ntotal over {len(rows)} calls: submit {rep:g} credits, {settled_text}, charged {chg:g} credits")
+    lines.append(f"poll interval resolution: the delay is when the charge was first seen; the true delay is up to one interval less.")
     lines.append("Cross-check the charged total with the usage export in the BFL dashboard.")
     return "\n".join(lines)
 
@@ -146,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--modes", nargs="+", default=["fast", "quality"], choices=["fast", "quality"])
     p.add_argument("--regions", nargs="+", default=["eu", "global"], choices=["eu", "global", "us"])
     p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--resolution", default="1MP",
+                   help='resolution sent with every call (default 1MP); "auto" sends none, so the API decides')
     p.add_argument("--poll", type=float, default=10.0, help="seconds between balance checks")
     p.add_argument("--max-wait", type=float, default=600.0, help="seconds to wait for each charge")
     p.add_argument("--out", type=Path, default=Path("cost-check"))
@@ -158,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     calls = len(a.modes) * len(a.regions) * a.reps
     expected = sum(LIST_PRICE[m] for m in a.modes) * len(a.regions) * a.reps
-    print(f"{calls} calls ({', '.join(a.modes)} x {', '.join(a.regions)} x {a.reps}), "
+    print(f"{calls} calls ({', '.join(a.modes)} x {', '.join(a.regions)} x {a.reps}, resolution {a.resolution}), "
           f"expected charge about {expected:g} credits (${expected / 100:.2f}).")
     print("Nothing else may use this BFL account during the run: the balance is shared.")
     if not a.yes and input("Start? [y/N] ").strip().lower() != "y":
@@ -175,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
             f.flush()
 
         rows = run(lambda region: bfl.BFLClient(key, region=region), a.modes, a.regions, a.reps,
-                   poll=a.poll, max_wait=a.max_wait, out=out)
+                   resolution=a.resolution, poll=a.poll, max_wait=a.max_wait, out=out)
     print(summary(rows))
     print(f"\nraw results: {path}")
     return 0

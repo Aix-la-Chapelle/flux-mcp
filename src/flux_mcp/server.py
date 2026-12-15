@@ -47,14 +47,19 @@ INSTRUCTIONS = """\
 Generates and edits images with the Black Forest Labs FLUX API.
 Every image costs credits, and the session has a credit budget: call check_credits
 before a large batch. Each result reports its cost and the host that processed it.
-Unless the user asks for quality mode, the server uses fast mode for the default model.
-Use region "eu" when the user needs processing in the EU. If a request is blocked by
+Unless the user asks otherwise, the server uses fast mode and resolution 1MP for the default model.
+Use region "eu" when the user needs processing in the EU; the server refuses "eu" for models
+that BFL does not yet host in the EU/EEA, and says which to use instead. If a request is blocked by
 content moderation, tell the user and suggest a rephrased prompt; do not retry the
 same prompt. edit_image only reads local files from the folders the user allowed.
 """
 
 
 class BudgetExceeded(Exception):
+    pass
+
+
+class RegionRefused(Exception):
     pass
 
 
@@ -67,6 +72,9 @@ class Settings:
     input_dirs: list[Path] = field(default_factory=list)
     model: str = bfl.DEFAULT_MODEL
     mode: Mode | None = None  # default mode for the default model; None = the API's default
+    # Default resolution for the default model; None = the API's default ("auto"). With "auto"
+    # the submit response quoted the 4K price, while billing followed the actual output size.
+    resolution: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -76,6 +84,7 @@ class Settings:
         mode = os.environ.get("FLUX_MCP_MODE", "fast").strip().lower()
         if mode not in ("fast", "quality", "none", ""):
             raise ValueError(f"FLUX_MCP_MODE must be fast, quality or none, not {mode!r}")
+        resolution = os.environ.get("FLUX_MCP_RESOLUTION", "1MP").strip()
         return cls(
             api_key=_load_api_key(),
             region=region.lower() if region else None,  # type: ignore[arg-type]
@@ -84,6 +93,7 @@ class Settings:
             input_dirs=dirs,
             model=os.environ.get("FLUX_MCP_MODEL", bfl.DEFAULT_MODEL),
             mode=mode if mode in ("fast", "quality") else None,  # type: ignore[arg-type]
+            resolution=None if resolution.lower() in ("", "auto", "none") else resolution,
         )
 
 
@@ -123,7 +133,9 @@ class Service:
 
     def __init__(self, settings: Settings, client_factory: Callable[..., bfl.BFLClient] | None = None):
         self.settings = settings
-        self.spent = 0.0  # sum of the costs the API reported this session
+        self.spent = 0.0  # per task: the settled cost if the API reports it, else the submit cost
+        self.reported = 0.0  # sum of the costs in the submit responses, for comparison
+        self.uncertain = False  # a submit may have been charged without a response
         # Balance when the session first read it, and the last balance seen. The real charge
         # is their difference. The balance updates a little after each call, so it is
         # measured per session, not per call.
@@ -145,6 +157,12 @@ class Service:
 
     # -- guardrails -------------------------------------------------------
     def check_budget(self) -> None:
+        if self.uncertain:
+            raise BudgetExceeded(
+                "A previous request may have been created and charged without a response, so this "
+                "session's spend is unknown. Ask the user to check the BFL dashboard; restarting the "
+                "server starts a new session."
+            )
         limit = self.settings.max_credits
         if limit is not None and self.counted() >= limit:
             raise BudgetExceeded(
@@ -166,13 +184,20 @@ class Service:
         return round(max(self.start_balance - self.last_balance, 0.0), 4)
 
     def counted(self) -> float:
-        """What the budget counts: the larger of reported and charged, so it never stops late."""
+        """What the budget counts: the larger of the per-task costs and the balance drop.
+
+        The balance is a safety net: it shows charges about 80 s late, but it also catches
+        anything the per-task figures miss. Taking the larger means the budget can stop
+        early, never late.
+        """
         return max(self.spent, self.charged() or 0.0)
 
     def resolve_input(self, image: str) -> str:
-        """URLs pass through. Local files must sit inside an allowed folder."""
-        if image.startswith(("http://", "https://")):
+        """https URLs pass through. Local files must sit inside an allowed folder."""
+        if image.startswith("https://"):
             return image
+        if image.startswith("http://"):
+            raise ToolError("Only https URLs are accepted as input images.")
         path = Path(image).expanduser().resolve()
         allowed = [self.settings.output_dir.resolve(), *(d.resolve() for d in self.settings.input_dirs)]
         if not any(path.is_relative_to(root) for root in allowed):
@@ -195,21 +220,46 @@ class Service:
                     images: list[str] | None, **params: Any) -> tuple[dict, bytes]:
         model = model or self.settings.model
         region = region or self.settings.region
-        if params.get("mode") is None and self.settings.mode and model == bfl.DEFAULT_MODEL:
-            params["mode"] = self.settings.mode  # other models may not accept "mode"
+        if region == "eu" and model in bfl.NOT_EU_HOSTED:
+            raise RegionRefused(
+                f"Region eu refused: BFL's integration guide says {model} is not yet hosted in EU/EEA "
+                "regions. For EU/EEA-only processing, use an EU-hosted model (the guide names FLUX 3 "
+                "and FLUX.2); otherwise use region global or us. Ask the user which they need."
+            )
+        if model == bfl.DEFAULT_MODEL:  # other models may not accept these parameters
+            if params.get("mode") is None and self.settings.mode:
+                params["mode"] = self.settings.mode
+            sized = any(params.get(k) is not None for k in ("resolution", "width", "height"))
+            if not sized and self.settings.resolution:
+                params["resolution"] = self.settings.resolution
         with self._factory(region=region, model=model) as client:
             self.note_balance(_balance(client))  # free call; also catches charges the API under-reports
             self.check_budget()
             started = time.monotonic()
-            result = client.generate(prompt, images=images, **params)
+            try:
+                result = client.generate(prompt, images=images, **params)
+            except bfl.SubmitUncertainError:
+                self.uncertain = True
+                raise
+            except Exception as exc:
+                task = getattr(exc, "task", None)
+                if task is not None and not isinstance(exc, bfl.ModerationError):
+                    # Submitted, then failed: assume it was charged. The docs say moderated
+                    # requests are not charged; anything else counts, to stay on the safe side.
+                    cost = float(task.get("cost") or 0)
+                    self.spent += cost
+                    self.reported += cost
+                raise
             seconds = round(time.monotonic() - started, 2)
         ext = _extension(result.image_bytes)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         path = self.settings.output_dir / f"{stamp}-{_slug(prompt)}{ext}"
         path.write_bytes(result.image_bytes)
-        # In live tests the reported cost was several times what the account was charged.
-        # The budget counts the larger of the two totals (see counted()).
-        self.spent += float(result.cost or 0)
+        # In live tests the submit cost was several times what the account was charged, so the
+        # settled cost from get_result is preferred when the API includes it.
+        task_cost = result.settled_cost if result.settled_cost is not None else result.cost
+        self.spent += float(task_cost or 0)
+        self.reported += float(result.cost or 0)
         record = {
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "tool": tool,
@@ -218,8 +268,9 @@ class Service:
             "params": {k: v for k, v in params.items() if v is not None},
             "file": str(path),
             "cost": result.cost,
+            "settled_cost": result.settled_cost,
             "seconds": seconds,
-            "region": result.region,
+            "endpoint": result.region,
             "processed_by": result.polling_host,
             "delivered_by": result.delivery_host,
             "task_id": result.task_id,
@@ -232,12 +283,17 @@ class Service:
         limit = self.settings.max_credits
         counted = self.counted()
         budget = f"{counted:g} of {limit:g}" if limit is not None else f"{counted:g} (no limit)"
-        cost = f"{record['cost']} credits as reported by the API (check_credits shows what the balance was charged)"
+        if record.get("settled_cost") is not None:
+            cost = f"{record['settled_cost']:g} credits settled"
+            if record["settled_cost"] != record["cost"]:
+                cost += f" (the submit response said {record['cost']})"
+        else:
+            cost = f"{record['cost']} credits from the submit response (no settled cost returned)"
         mode = record["params"].get("mode")
         return (
             f"Saved {_show(record['file'])}" + (f" ({mode} mode)" if mode else "") + "\n"
             f"cost: {cost} · session spend: {budget} credits\n"
-            f"region: {record['region']} · processed by {record['processed_by']} · "
+            f"endpoint: {record['endpoint']} · processed by {record['processed_by']} · "
             f"delivered by {record['delivered_by']} · {record['seconds']} s"
         )
 
@@ -269,8 +325,13 @@ def _explain(exc: Exception) -> ToolError:
     """Turn API errors into messages a model can act on."""
     if isinstance(exc, ToolError):
         return exc
-    if isinstance(exc, BudgetExceeded):
+    if isinstance(exc, (BudgetExceeded, RegionRefused)):
         return ToolError(str(exc))
+    if isinstance(exc, bfl.SubmitUncertainError):
+        return ToolError(
+            f"{exc} Do not retry automatically: tell the user. Further paid calls in this session "
+            "are refused until the server is restarted."
+        )
     if isinstance(exc, bfl.ModerationError):
         reasons = ", ".join(exc.reasons) or "no reason given"
         return ToolError(
@@ -278,7 +339,10 @@ def _explain(exc: Exception) -> ToolError:
             "Tell the user, and suggest a rephrased prompt instead of retrying the same one."
         )
     if isinstance(exc, bfl.AuthError):
-        return ToolError("The API key was rejected or is missing. The user needs to set BFL_API_KEY for this server.")
+        return ToolError(
+            "The API key was rejected or is missing. The user needs to set BFL_API_KEY_FILE (a file "
+            "with permissions 600) or BFL_API_KEY for this server; the server log says which."
+        )
     if isinstance(exc, bfl.InsufficientCreditsError):
         return ToolError("The BFL account is out of credits. The user needs to top up in the BFL dashboard.")
     if isinstance(exc, bfl.RequestValidationError):
@@ -292,7 +356,7 @@ def _explain(exc: Exception) -> ToolError:
 
 
 def create_server(service: Service) -> MCPServer:
-    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.2.1")
+    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.3.0")
     paid = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
     async def _run(tool: str, prompt: str, preview: bool, **kw: Any) -> list:
@@ -309,6 +373,7 @@ def create_server(service: Service) -> MCPServer:
     async def generate_image(
         prompt: str,
         aspect_ratio: str | None = None,
+        resolution: str | None = None,
         width: int | None = None,
         height: int | None = None,
         mode: Mode | None = None,
@@ -320,14 +385,16 @@ def create_server(service: Service) -> MCPServer:
     ) -> list:
         """Generate an image from a text prompt. Costs credits.
 
-        For the default model the server uses fast mode unless mode "quality" is passed
-        (configurable with FLUX_MCP_MODE). Leave other optional parameters empty to use the model's defaults; parameters differ per
-        model (for example FLUX.2 Klein takes width/height and seed). region "eu" keeps
-        processing in EU regions. The image is saved to the output folder.
+        For the default model the server uses fast mode and resolution "1MP" unless the
+        request says otherwise (FLUX_MCP_MODE, FLUX_MCP_RESOLUTION); higher resolutions cost
+        more. Leave other optional parameters empty to use the
+        model's defaults; parameters differ per model (for example FLUX.2 Klein takes
+        width/height and seed). region "eu" routes to EU regions and is refused for models
+        BFL does not yet host there. The image is saved to the output folder.
         """
         return await _run(
             "generate_image", prompt, return_preview, model=model, region=region,
-            aspect_ratio=aspect_ratio, width=width, height=height, mode=mode, seed=seed,
+            aspect_ratio=aspect_ratio, resolution=resolution, width=width, height=height, mode=mode, seed=seed,
             output_format=output_format,
         )
 
@@ -372,23 +439,30 @@ def create_server(service: Service) -> MCPServer:
             charge = "no charge visible in the balance yet (it updates a little after each call; check again shortly)"
         else:
             charge = "nothing charged yet"
-        return (
-            f"account: {left:g} credits left · session: {service.spent:g} credits reported by the API, "
-            f"{charge} · budget counts {budget}"
-        )
+        per_task = f"{service.spent:g} credits per task (settled cost where the API returns it)"
+        if service.reported != service.spent:
+            per_task += f"; the submit responses said {service.reported:g}"
+        return f"account: {left:g} credits left · session: {per_task}; {charge} · budget counts {budget}"
+
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     async def list_images(limit: int = 10) -> str:
-        """List the most recent images this server created, newest first, with cost and region."""
+        """List the most recent images this server created, newest first, with cost and hosts."""
         if not service.manifest.exists():
             return "No images yet."
         lines = service.manifest.read_text(encoding="utf-8").splitlines()[-max(1, min(limit, 100)):]
-        rows = [json.loads(line) for line in reversed(lines)]
-        return "\n".join(
-            f"{r['time']} · {r['tool']} · {r['cost']} credits"
-            + f" · {r['region']}/{r['processed_by']} · {_show(r['file'])}"
-            for r in rows
-        )
+        out = []
+        for line in reversed(lines):
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                out.append("(unreadable manifest line skipped)")
+                continue
+            cost = r.get("settled_cost") if r.get("settled_cost") is not None else r.get("cost")
+            endpoint = r.get("endpoint", r.get("region"))  # manifests before 0.3.0 used "region"
+            out.append(f"{r.get('time')} · {r.get('tool')} · {cost} credits · endpoint {endpoint}, "
+                       f"processed by {r.get('processed_by')} · {_show(r.get('file', ''))}")
+        return "\n".join(out)
 
     return server
 

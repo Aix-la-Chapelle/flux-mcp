@@ -18,9 +18,16 @@ JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
 class FakeBFL:
     """Mock of the BFL API: submit, poll (on a regional host), download, credits."""
 
-    def __init__(self, status: str = "Ready", cost: float = 0.75, charge: float | None = None):
+    def __init__(self, status: str = "Ready", cost: float = 0.75, charge: float | None = None,
+                 settled: float | None = None, polling_host: str = "api.eu9.bfl.ai",
+                 post_error: Exception | None = None, post_status: int = 200, download_status: int = 200):
         self.status = status
         self.cost = cost  # what the submit response reports
+        self.settled = settled  # settled cost in get_result; None = field absent
+        self.polling_host = polling_host
+        self.post_error = post_error
+        self.post_status = post_status
+        self.download_status = download_status
         self.charge = cost if charge is None else charge  # what the balance really loses
         self.balance = 123.5
         self.bodies: list[dict] = []
@@ -31,17 +38,27 @@ class FakeBFL:
         path = request.url.path
         if request.method == "POST" and path.startswith("/v1/"):
             self.bodies.append(json.loads(request.content))
-            self.balance -= self.charge
+            self.balance -= self.charge  # the task is accepted (and charged) before any error below
+            if self.post_error is not None:
+                raise self.post_error
+            if self.post_status != 200:
+                return httpx.Response(self.post_status, text="server error")
             return httpx.Response(200, json={
                 "id": "t1", "cost": self.cost,
-                "polling_url": "https://api.eu9.bfl.ai/v1/get_result?id=t1",
+                "polling_url": f"https://{self.polling_host}/v1/get_result?id=t1",
             })
         if path == "/v1/get_result":
+            assert request.headers.get("x-key") == "test-key"
             if self.status == "Ready":
-                return httpx.Response(200, json={"status": "Ready", "result": {"sample": "https://delivery.eu9.bfl.ai/r.jpg"}})
+                body = {"id": "t1", "status": "Ready", "result": {"sample": "https://delivery.eu9.bfl.ai/r.jpg"}}
+                if self.settled is not None:
+                    body["cost"] = self.settled
+                return httpx.Response(200, json=body)
             return httpx.Response(200, json={"status": self.status, "details": {"Moderation Reasons": ["Sexual"]}})
         if path == "/r.jpg":
             assert "x-key" not in request.headers  # the key never goes to the delivery host
+            if self.download_status != 200:
+                return httpx.Response(self.download_status, text="expired")
             return httpx.Response(200, content=JPEG)
         if path == "/v1/credits":
             return httpx.Response(200, json={"credits": self.balance})
@@ -73,12 +90,12 @@ async def test_lists_four_tools_with_annotations(tmp_path):
 @pytest.mark.anyio
 async def test_generate_saves_image_reports_cost_and_region(tmp_path):
     fake = FakeBFL()
-    server, service = make_server(tmp_path, fake, region="eu")
+    server, service = make_server(tmp_path, fake, region="eu", model="flux-2-klein-9b")
     async with Client(server) as client:
         result = await client.call_tool("generate_image", {"prompt": "A red bicycle", "aspect_ratio": "16:9"})
     assert not result.is_error
     text, image = result.content
-    assert "cost: 0.75 credits" in text.text
+    assert "cost: 0.75 credits from the submit response" in text.text
     assert "processed by api.eu9.bfl.ai" in text.text
     assert image.type == "image" and image.mime_type == "image/jpeg"
     assert fake.hosts[0] == "api.eu.bfl.ai"  # region eu -> EU endpoint
@@ -86,7 +103,7 @@ async def test_generate_saves_image_reports_cost_and_region(tmp_path):
     saved = list((tmp_path / "out").glob("*-a-red-bicycle.jpg"))
     assert len(saved) == 1 and saved[0].read_bytes() == JPEG
     record = json.loads(service.manifest.read_text().splitlines()[0])
-    assert record["region"] == "eu" and record["cost"] == 0.75
+    assert record["endpoint"] == "eu" and record["cost"] == 0.75 and record["settled_cost"] is None
 
 
 @pytest.mark.anyio
@@ -227,9 +244,9 @@ async def test_check_credits_shows_reported_and_charged(tmp_path):
         made = await client.call_tool("generate_image", {"prompt": "van"})
         await client.call_tool("generate_image", {"prompt": "van again"})
         credits = await client.call_tool("check_credits", {})
-    assert "5.5 credits as reported by the API" in made.content[0].text
+    assert "5.5 credits from the submit response (no settled cost returned)" in made.content[0].text
     text = credits.content[0].text
-    assert "11 credits reported by the API, 1.5 charged so far" in text
+    assert "11 credits per task" in text and "1.5 charged so far" in text
     assert "budget counts 11 of 30" in text  # the larger total
 
 
@@ -273,12 +290,30 @@ async def test_default_mode_applies_only_to_default_model(tmp_path):
     assert "mode" not in fake.bodies[2]  # other models may reject the parameter
 
 
+@pytest.mark.anyio
+async def test_default_resolution_applies_only_when_size_not_set(tmp_path):
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake, resolution="1MP")
+    async with Client(server) as client:
+        await client.call_tool("generate_image", {"prompt": "a"})
+        await client.call_tool("generate_image", {"prompt": "b", "resolution": "4MP"})
+        await client.call_tool("generate_image", {"prompt": "c", "width": 512, "height": 512})
+        await client.call_tool("generate_image", {"prompt": "d", "model": "flux-2-klein-9b"})
+    assert fake.bodies[0]["resolution"] == "1MP"
+    assert fake.bodies[1]["resolution"] == "4MP"  # an explicit choice wins
+    assert "resolution" not in fake.bodies[2]  # explicit width/height
+    assert "resolution" not in fake.bodies[3]  # other models
+
+
 def test_mode_setting_from_env(monkeypatch):
     assert Settings.from_env().mode == "fast"
     monkeypatch.setenv("FLUX_MCP_MODE", "none")
     assert Settings.from_env().mode is None
     monkeypatch.setenv("FLUX_MCP_MODE", "quality")
     assert Settings.from_env().mode == "quality"
+    assert Settings.from_env().resolution == "1MP"
+    monkeypatch.setenv("FLUX_MCP_RESOLUTION", "auto")
+    assert Settings.from_env().resolution is None
     monkeypatch.setenv("FLUX_MCP_MODE", "turbo")
     with pytest.raises(ValueError):
         Settings.from_env()
@@ -299,3 +334,143 @@ async def test_paths_shown_without_home_folder(tmp_path, monkeypatch):
         assert str(tmp_path) not in text
     assert made.content[0].text.startswith("Saved ~/out/")
     assert "~/private/van.jpg" in refused.content[0].text
+
+
+# -- added after an independent review of 0.2.1 ---------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_settled_cost_is_preferred_and_shown(tmp_path):
+    # get_result documents a settled cost; when present, the budget uses it.
+    fake = FakeBFL(cost=5.5, charge=0.75, settled=0.75)
+    server, service = make_server(tmp_path, fake, max_credits=30)
+    async with Client(server) as client:
+        made = await client.call_tool("generate_image", {"prompt": "van"})
+        credits = await client.call_tool("check_credits", {})
+    assert "0.75 credits settled (the submit response said 5.5)" in made.content[0].text
+    assert service.spent == 0.75 and service.reported == 5.5
+    assert "budget counts 0.75 of 30" in credits.content[0].text
+    record = json.loads(service.manifest.read_text().splitlines()[0])
+    assert record["cost"] == 5.5 and record["settled_cost"] == 0.75
+
+
+@pytest.mark.anyio
+async def test_eu_refused_for_model_not_hosted_in_eu(tmp_path):
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake, region="eu")  # default model is flux-3.1-image
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "van"})
+    assert result.is_error and "not yet hosted in EU/EEA" in result.content[0].text
+    assert fake.bodies == [] and fake.hosts == []  # nothing sent, not even a balance read
+
+
+@pytest.mark.anyio
+async def test_post_read_timeout_is_not_retried_and_blocks_the_session(tmp_path):
+    # The task may have been accepted before the timeout: a retry could charge twice.
+    fake = FakeBFL(post_error=httpx.ReadTimeout("read timed out"))
+    server, _ = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        first = await client.call_tool("generate_image", {"prompt": "one"})
+        second = await client.call_tool("generate_image", {"prompt": "two"})
+    assert first.is_error and "may have been created and charged" in first.content[0].text
+    assert second.is_error and "spend is unknown" in second.content[0].text
+    assert len(fake.bodies) == 1  # one POST, no retry, and nothing after it
+
+
+@pytest.mark.anyio
+async def test_post_server_error_is_not_retried(tmp_path):
+    fake = FakeBFL(post_status=502)
+    server, _ = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "one"})
+    assert result.is_error and "may have been created and charged" in result.content[0].text
+    assert len(fake.bodies) == 1
+
+
+def test_post_connect_error_is_retried():
+    # A connection that was never made cannot have created a task: safe to retry.
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.ConnectError("refused")
+            return httpx.Response(200, json={"id": "t1", "cost": 1, "polling_url": "https://api.bfl.ai/v1/get_result?id=t1"})
+        return httpx.Response(404)
+
+    client = bfl.BFLClient("k", transport=httpx.MockTransport(handler), sleep=lambda _: None)
+    assert client.submit("x")["id"] == "t1" and len(calls) == 2
+
+
+@pytest.mark.anyio
+async def test_failure_after_submit_still_counts_against_budget(tmp_path):
+    # The review reproduced six paid submits through a 1-credit budget when downloads failed.
+    fake = FakeBFL(cost=1.5, download_status=403)
+    server, service = make_server(tmp_path, fake, max_credits=1.0)
+    async with Client(server) as client:
+        first = await client.call_tool("generate_image", {"prompt": "one"})
+        second = await client.call_tool("generate_image", {"prompt": "two"})
+    assert first.is_error and second.is_error
+    assert "Session budget reached" in second.content[0].text
+    assert len(fake.bodies) == 1 and service.spent == 1.5
+
+
+@pytest.mark.anyio
+async def test_key_is_not_sent_to_a_non_bfl_polling_host(tmp_path):
+    fake = FakeBFL(polling_host="attacker.example")
+    server, service = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "one"})
+    assert result.is_error and "not a BFL host" in result.content[0].text
+    assert "attacker.example" not in fake.hosts
+    assert service.spent == 0.75  # submitted, so still counted
+
+
+@pytest.mark.anyio
+async def test_no_card_generated_is_a_final_status(tmp_path):
+    fake = FakeBFL(status="No Card Generated")
+    server, _ = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "one"})
+    assert result.is_error and "No Card Generated" in result.content[0].text
+    assert fake.hosts.count("api.eu9.bfl.ai") == 1  # polled once, not until the timeout
+
+
+@pytest.mark.anyio
+async def test_http_image_urls_are_refused(tmp_path):
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("edit_image", {"prompt": "blue", "image": "http://example.com/a.jpg"})
+    assert result.is_error and "Only https URLs" in result.content[0].text
+    assert fake.bodies == []
+
+
+@pytest.mark.anyio
+async def test_path_escape_is_refused(tmp_path):
+    secret = tmp_path / "secret.jpg"
+    secret.write_bytes(JPEG)
+    (tmp_path / "out").mkdir()
+    sneaky = str(tmp_path / "out" / ".." / "secret.jpg")
+    link = tmp_path / "out" / "link.jpg"
+    link.symlink_to(secret)
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        dotdot = await client.call_tool("edit_image", {"prompt": "blue", "image": sneaky})
+        symlink = await client.call_tool("edit_image", {"prompt": "blue", "image": str(link)})
+    assert dotdot.is_error and symlink.is_error
+    assert fake.bodies == []
+
+
+@pytest.mark.anyio
+async def test_unreadable_manifest_line_does_not_break_the_list(tmp_path):
+    server, service = make_server(tmp_path, FakeBFL())
+    async with Client(server) as client:
+        await client.call_tool("generate_image", {"prompt": "a lamp"})
+        with service.manifest.open("a") as f:
+            f.write("{not json\n")
+        listing = await client.call_tool("list_images", {})
+    text = listing.content[0].text
+    assert "unreadable manifest line skipped" in text and "a-lamp" in text

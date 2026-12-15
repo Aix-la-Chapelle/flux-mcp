@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flux-mcp"
-version = "0.2.1"
+version = "0.3.0"
 description = "MCP server that lets AI agents generate and edit images with the Black Forest Labs FLUX API, with a credit budget and region control"
 readme = "README.md"
 requires-python = ">=3.10"
