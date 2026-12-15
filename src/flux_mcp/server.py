@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -71,13 +72,32 @@ class Settings:
         dirs = [Path(d).expanduser() for d in os.environ.get("FLUX_MCP_INPUT_DIRS", "").split(os.pathsep) if d]
         region = os.environ.get("BFL_REGION") or None
         return cls(
-            api_key=os.environ.get("BFL_API_KEY"),
+            api_key=_load_api_key(),
             region=region.lower() if region else None,  # type: ignore[arg-type]
             max_credits=float(limit) if limit and limit.lower() != "none" else None,
             output_dir=Path(os.environ.get("FLUX_MCP_OUTPUT_DIR", "flux-output")).expanduser(),
             input_dirs=dirs,
             model=os.environ.get("FLUX_MCP_MODEL", bfl.DEFAULT_MODEL),
         )
+
+
+def _load_api_key() -> str | None:
+    """Prefer a key file over a key in the environment.
+
+    With BFL_API_KEY_FILE, an MCP client's config file holds only a path, not the key.
+    Like SSH, a key file that other users can read is refused.
+    """
+    path = os.environ.get("BFL_API_KEY_FILE")
+    if not path:
+        return os.environ.get("BFL_API_KEY") or None
+    key_file = Path(path).expanduser()
+    if not key_file.is_file():
+        log.warning("BFL_API_KEY_FILE %s does not exist", key_file)
+        return None
+    if os.name == "posix" and key_file.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        log.warning("Refusing %s: other users can read it. Run: chmod 600 %s", key_file, key_file)
+        return None
+    return key_file.read_text(encoding="utf-8").strip() or None
 
 
 class Service:

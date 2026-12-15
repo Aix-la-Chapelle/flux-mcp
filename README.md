@@ -7,7 +7,7 @@ images with the [Black Forest Labs FLUX API](https://docs.bfl.ai), with the guar
 API needs when an agent is the one calling it.
 
 > Status: all four tools tested end to end through a real MCP client against a mocked API
-> (9 tests), and the server started over stdio as a separate process. Against the live API:
+> (12 tests), and the server started over stdio as a separate process. Against the live API:
 > `check_credits`, and one `generate_image` call via the EU endpoint, processed and delivered
 > by hosts named `api.isr.bfl.ai` and `delivery.isr.bfl.ai`, in about 4 seconds.
 > `edit_image` has not yet been run against the live API.
@@ -23,7 +23,7 @@ trusted to avoid that on its own, so the server enforces it:
 | Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`). Once it is reached, requests are refused before they reach the API, and the model is told to ask the user. |
 | Uploading private files | `edit_image` reads local files only from the output folder and folders listed in `FLUX_MCP_INPUT_DIRS`. Any other path is refused. |
 | Unclear data location | Region `global`, `eu` or `us` per call or per server. Every result reports the host that processed and delivered it, and the manifest keeps it as evidence. |
-| Leaking the API key | The key is sent only to the BFL API. Result downloads use a separate HTTP client without the key. |
+| Leaking the API key | The key can live in its own file (`BFL_API_KEY_FILE`), so the MCP client's config holds only a path. A key file that other users can read is refused, as SSH does. The key is sent only to the BFL API; result downloads use a separate HTTP client without it, and request URLs are not logged. |
 | Retrying blocked prompts | Moderation, auth, credit and validation errors come back as plain instructions: what happened and what to do next. |
 
 ## Tools
@@ -45,7 +45,15 @@ git clone https://github.com/Aix-la-Chapelle/flux-mcp.git
 cd flux-mcp
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest -q            # 9 tests, no API key or credits needed
+pytest -q            # 12 tests, no API key or credits needed
+```
+
+Store the API key in a file only you can read. The key is typed hidden and never shows up
+in your shell history:
+
+```bash
+mkdir -p ~/.config/flux-mcp && chmod 700 ~/.config/flux-mcp
+( umask 077; read -rsp "BFL API key: " k; echo; printf '%s' "$k" > ~/.config/flux-mcp/bfl.key; unset k )
 ```
 
 Configure your MCP client to start the server. For Claude Desktop, add this to
@@ -57,7 +65,7 @@ Configure your MCP client to start the server. For Claude Desktop, add this to
     "flux": {
       "command": "/absolute/path/to/flux-mcp/.venv/bin/flux-mcp",
       "env": {
-        "BFL_API_KEY": "your-key",
+        "BFL_API_KEY_FILE": "/home/you/.config/flux-mcp/bfl.key",
         "BFL_REGION": "eu",
         "FLUX_MCP_MAX_CREDITS": "10",
         "FLUX_MCP_OUTPUT_DIR": "/absolute/path/to/flux-output",
@@ -68,12 +76,14 @@ Configure your MCP client to start the server. For Claude Desktop, add this to
 }
 ```
 
-Other MCP clients use the same command and environment variables. The config file then holds
-your API key, so keep it private.
+Other MCP clients use the same command and environment variables. The config holds only the
+path to the key, not the key itself. `BFL_API_KEY` also works, but then the key sits in the
+config file.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BFL_API_KEY` | required | Your BFL API key |
+| `BFL_API_KEY_FILE` | recommended | Path to a file holding the key (permissions 600). Takes precedence over `BFL_API_KEY` |
+| `BFL_API_KEY` | | The key itself, if you do not use a key file |
 | `BFL_REGION` | `global` | Default region: `global`, `eu` or `us` |
 | `FLUX_MCP_MAX_CREDITS` | `20` | Session budget in credits (`none` for no limit) |
 | `FLUX_MCP_OUTPUT_DIR` | `./flux-output` | Where images and `manifest.jsonl` go |
@@ -121,7 +131,8 @@ your API key, so keep it private.
 the BFL API mocked by `httpx.MockTransport`. It covers: tool listing and annotations, saving
 and reporting cost and region, the EU endpoint being used, no empty parameters sent, the budget
 stopping a second call before it reaches the API, parallel calls not overshooting it, moderation messages, refusing files outside
-the allowed folders, accepting files inside them, credits, the image list, and a missing key.
+the allowed folders, accepting files inside them, credits, the image list, a missing key, and
+the key file (used when present, refused when other users can read it).
 `tests/conftest.py` removes `BFL_*` variables from the environment and blocks real network
 access, so the tests cannot spend credits even with a key loaded in your shell.
 GitHub Actions runs them on Python 3.10 to 3.13 for every push, with no secrets configured.

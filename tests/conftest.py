@@ -7,7 +7,7 @@ import pytest
 @pytest.fixture(autouse=True)
 def no_real_api(monkeypatch):
     # A key loaded in the developer's shell must not leak into tests.
-    for name in ("BFL_API_KEY", "BFL_REGION", "BFL_BASE_URL", "FLUX_MCP_MAX_CREDITS",
+    for name in ("BFL_API_KEY", "BFL_API_KEY_FILE", "BFL_REGION", "BFL_BASE_URL", "FLUX_MCP_MAX_CREDITS",
                  "FLUX_MCP_OUTPUT_DIR", "FLUX_MCP_INPUT_DIRS", "FLUX_MCP_MODEL"):
         monkeypatch.delenv(name, raising=False)
 

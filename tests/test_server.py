@@ -166,3 +166,29 @@ async def test_parallel_calls_overshoot_budget_by_at_most_one_image(tmp_path):
             for i in range(4):
                 tg.start_soon(client.call_tool, "generate_image", {"prompt": f"p{i}"})
     assert len(fake.bodies) == 1 and service.spent == 1.5
+
+
+def test_key_file_is_used_and_beats_env(tmp_path, monkeypatch):
+    key = tmp_path / "bfl.key"
+    key.write_text("key-from-file\n")
+    key.chmod(0o600)
+    monkeypatch.setenv("BFL_API_KEY", "key-from-env")
+    monkeypatch.setenv("BFL_API_KEY_FILE", str(key))
+    assert Settings.from_env().api_key == "key-from-file"
+
+
+def test_key_file_readable_by_others_is_refused(tmp_path, monkeypatch, caplog):
+    key = tmp_path / "bfl.key"
+    key.write_text("secret")
+    key.chmod(0o644)
+    monkeypatch.setenv("BFL_API_KEY_FILE", str(key))
+    assert Settings.from_env().api_key is None
+    assert "chmod 600" in caplog.text and "secret" not in caplog.text
+
+
+def test_missing_key_file_and_env_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("BFL_API_KEY_FILE", str(tmp_path / "nope.key"))
+    assert Settings.from_env().api_key is None
+    monkeypatch.delenv("BFL_API_KEY_FILE")
+    monkeypatch.setenv("BFL_API_KEY", "key-from-env")
+    assert Settings.from_env().api_key == "key-from-env"
