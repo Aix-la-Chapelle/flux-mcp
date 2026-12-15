@@ -43,7 +43,9 @@ PROMPT = (
     "Studio product photo of a plain white panel van, three-quarter front view, "
     "no logos, light grey seamless background"
 )
-LIST_PRICE = {"fast": 0.75, "quality": 1.5}  # credits per 1 MP image, as billed on 13-15 Dec 2026
+# Credits per 1 MP image, as billed on 13-15 Dec 2026 (50% launch discount until 17 Dec).
+# Only used for the estimate shown before a run; the run itself measures the real charge.
+LIST_PRICE = {"fast": 0.75, "quality": 1.5}
 
 
 @dataclass
@@ -111,15 +113,22 @@ def wait_for_charge(read: Callable[[], float], before: float, *, poll: float, ma
     return None, None
 
 
-def wait_until_stable(read: Callable[[], float], *, poll: float, sleep: Callable[[float], None]) -> float:
-    """Wait until two balance reads in a row agree, so earlier charges have settled."""
+def wait_until_stable(read: Callable[[], float], *, poll: float, sleep: Callable[[float], None],
+                      max_wait: float = 600.0, now: Callable[[], float] = time.monotonic) -> float:
+    """Wait until two balance reads in a row agree, so earlier charges have settled.
+
+    Gives up after max_wait: a balance that keeps moving means something else is using
+    the account, and the measurement would be wrong anyway.
+    """
+    start = now()
     last = read()
-    while True:
+    while now() - start <= max_wait:
         sleep(poll)
         current = read()
         if abs(current - last) < 1e-9:
             return current
         last = current
+    raise RuntimeError("the balance did not settle: is something else using this account? Measurement stopped.")
 
 
 def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list[str], reps: int, *,
@@ -128,7 +137,7 @@ def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list
         log: Callable[[str], None] = print) -> list[Row]:
     rows: list[Row] = []
     with factory("global") as reader:
-        balance = wait_until_stable(reader.credits, poll=poll, sleep=sleep)
+        balance = wait_until_stable(reader.credits, poll=poll, sleep=sleep, max_wait=max_wait, now=now)
         log(f"start balance: {balance:g} credits (stable)")
         for n, (rep, mode, region) in enumerate(product(range(reps), modes, regions), start=1):
             with factory(region) as client:
@@ -163,7 +172,7 @@ def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list
                 f"{'timeout' if delay is None else f'~{delay:g} s'} · {pixels} · {result.polling_host}")
             if after is None:
                 log("    the balance did not move within --max-wait; waiting until it is stable before the next call")
-                after = wait_until_stable(reader.credits, poll=poll, sleep=sleep)
+                after = wait_until_stable(reader.credits, poll=poll, sleep=sleep, max_wait=max_wait, now=now)
             balance = after
     return rows
 
@@ -194,7 +203,8 @@ def summary(rows: list[Row]) -> str:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--modes", nargs="+", default=["fast", "quality"], choices=["fast", "quality"])
-    p.add_argument("--regions", nargs="+", default=["eu", "global"], choices=["eu", "global", "us"])
+    # FLUX 3.1 is not hosted in the EU, so the client refuses "eu" with the default model.
+    p.add_argument("--regions", nargs="+", default=["global", "us"], choices=["eu", "global", "us"])
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--resolution", default="1MP",
                    help='resolution sent with every call (default 1MP); "auto" sends none, so the API decides')

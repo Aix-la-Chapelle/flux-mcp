@@ -75,6 +75,19 @@ class SubmitUncertainError(BFLError):
     """A submit failed in a way that may still have created (and charged) a task."""
 
 
+class RegionError(BFLError):
+    """The EU endpoint was chosen for a model that BFL does not host in the EU/EEA."""
+
+
+def is_bfl_host(host: str) -> bool:
+    return host == "bfl.ai" or host.endswith(TRUSTED_SUFFIX)
+
+
+def is_eu_endpoint(base_url: str) -> bool:
+    """True for the EU endpoint and the legacy EU ones (api.eu.bfl.ai, api.eu1.bfl.ai, ...)."""
+    return httpx.URL(base_url).host.startswith("api.eu")
+
+
 class PollTimeoutError(BFLError):
     """The task did not become Ready within the poll timeout."""
 
@@ -150,8 +163,18 @@ class BFLClient:
                 raise ValueError(f"unknown region {region!r}, choose one of {sorted(REGIONS)}")
             self.region = region
             base_url = REGIONS[region]
+        u = httpx.URL(base_url)
+        if u.scheme != "https" or not is_bfl_host(u.host):
+            # The key goes to this host with every request, so only BFL hosts over https.
+            raise ValueError(f"base URL must be https on a bfl.ai host, not {base_url!r}")
+        # Decided on the actual endpoint, so BFL_BASE_URL cannot route around it.
+        if is_eu_endpoint(base_url) and model in NOT_EU_HOSTED:
+            raise RegionError(
+                f"{model} is not yet hosted in EU/EEA regions, according to BFL's integration guide, "
+                "so the EU endpoint is refused for it. For EU/EEA-only processing use an EU-hosted "
+                "model (the guide names FLUX 3 and FLUX.2); otherwise use the global or US endpoint."
+            )
         self.base_url = base_url
-        self._own_host = httpx.URL(base_url).host
         # Authenticated client: only for BFL API calls (submit + polling).
         self._api = httpx.Client(
             base_url=base_url,
@@ -216,13 +239,10 @@ class BFLClient:
         raise AssertionError("unreachable")
 
     def _check_trusted(self, url: str) -> None:
-        """Refuse to send the API key anywhere but BFL (or the configured base URL)."""
+        """Refuse to send the API key anywhere but a BFL host over https."""
         u = httpx.URL(url)
-        host = u.host
-        if u.scheme != "https" and host != self._own_host:
-            raise BFLError(f"refusing to send the API key over {u.scheme}: {host}")
-        if not (host == self._own_host or host == "bfl.ai" or host.endswith(TRUSTED_SUFFIX)):
-            raise BFLError(f"refusing to send the API key to {host}: not a BFL host")
+        if u.scheme != "https" or not is_bfl_host(u.host):
+            raise BFLError(f"refusing to send the API key to {u.scheme}://{u.host}: not a BFL host over https")
 
     # -- public API --------------------------------------------------------
     def submit(self, prompt: str, *, images: Iterable[str | Path] | None = None, **params: Any) -> dict:
@@ -286,22 +306,24 @@ class BFLClient:
         """
         start = time.monotonic()
         task = self.submit(prompt, images=images, **params)
+        saved = None
         try:
             data = self.wait(task)
             url = (data.get("result") or {}).get("sample")
             if not url:
                 raise TaskFailedError(f"task {task.get('id')} is Ready but has no result URL")
             image = self.download(url)  # right away: the signed URL expires
-        except (BFLError, httpx.HTTPError) as exc:
+            if out_path:
+                saved = Path(out_path)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                partial = saved.with_name(saved.name + ".part")
+                partial.write_bytes(image)
+                partial.replace(saved)  # atomic: a crash never leaves a truncated file that a rerun would skip
+        except Exception as exc:
+            # Whatever failed (API, network, bad JSON, disk), the task was submitted and may
+            # be charged: attach it so the caller can still account for it.
             exc.task = task  # type: ignore[attr-defined]
             raise
-        saved = None
-        if out_path:
-            saved = Path(out_path)
-            saved.parent.mkdir(parents=True, exist_ok=True)
-            partial = saved.with_name(saved.name + ".part")
-            partial.write_bytes(image)
-            partial.replace(saved)  # atomic: a crash never leaves a truncated file that a rerun would skip
         return GenerationResult(
             task_id=task["id"],
             image_url=url,
@@ -321,8 +343,11 @@ class BFLClient:
 
 def _raise_for_status(resp: httpx.Response) -> None:
     code = resp.status_code
-    if code < 400:
+    if code < 300:
         return
+    if code < 400:
+        # httpx does not follow redirects here; a redirect body is not a result.
+        raise BFLError(f"{code}: unexpected redirect to {resp.headers.get('location', 'unknown')}")
     detail = resp.text[:500]
     if code in (401, 403):
         raise AuthError(f"{code}: {detail}")

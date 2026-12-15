@@ -474,3 +474,85 @@ async def test_unreadable_manifest_line_does_not_break_the_list(tmp_path):
         listing = await client.call_tool("list_images", {})
     text = listing.content[0].text
     assert "unreadable manifest line skipped" in text and "a-lamp" in text
+
+
+# -- added after a second independent review ------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_large_or_unknown_sizes_are_refused_before_any_request(tmp_path):
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake, max_mp=4.2)
+    async with Client(server) as client:
+        big = await client.call_tool("generate_image", {"prompt": "a", "resolution": "4k"})
+        auto = await client.call_tool("generate_image", {"prompt": "b", "resolution": "auto"})
+        wide = await client.call_tool("generate_image", {"prompt": "c", "width": 3000, "height": 3000})
+        ok = await client.call_tool("generate_image", {"prompt": "d", "resolution": "2MP"})
+    for result in (big, auto, wide):
+        assert result.is_error and "FLUX_MCP_MAX_MP" in result.content[0].text
+    assert not ok.is_error
+    assert len(fake.bodies) == 1  # only the 2MP request was sent
+
+
+def test_requested_mp():
+    from flux_mcp.server import requested_mp
+    assert requested_mp({"resolution": "1MP"}) == 1
+    assert requested_mp({"resolution": "2k"}) == 4.19
+    assert requested_mp({"resolution": "auto"}) == 16.78  # unknown size counts as 4K
+    assert requested_mp({"width": 1024, "height": 768}) == 1024 * 768 / 1e6
+    assert requested_mp({}) is None
+
+
+@pytest.mark.anyio
+async def test_cost_is_counted_even_if_saving_the_file_fails(tmp_path, monkeypatch):
+    fake = FakeBFL(cost=1.5)
+    server, service = make_server(tmp_path, fake)
+    real_write = Path.write_bytes
+
+    def failing_write(self, data):
+        if self.suffix == ".jpg":
+            raise OSError("disk full")
+        return real_write(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", failing_write)
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "one"})
+    assert result.is_error
+    assert service.spent == 1.5  # paid for, so counted
+
+
+@pytest.mark.anyio
+async def test_a_top_up_does_not_hide_earlier_charges(tmp_path):
+    fake = FakeBFL(cost=0.75)
+    server, service = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        await client.call_tool("generate_image", {"prompt": "one"})
+        await client.call_tool("check_credits", {})  # sees the 0.75 drop
+        fake.balance += 100  # the user tops up
+        credits = await client.call_tool("check_credits", {})
+    assert "0.75 charged so far" in credits.content[0].text
+    assert service.charged() == 0.75
+
+
+@pytest.mark.anyio
+async def test_redirect_on_download_is_an_error_not_an_image(tmp_path):
+    fake = FakeBFL(cost=0.75, download_status=302)
+    server, service = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "one"})
+    assert result.is_error and "redirect" in result.content[0].text
+    assert service.spent == 0.75 and not list((tmp_path / "out").glob("*.bin"))
+
+
+def test_base_url_must_be_a_bfl_host_over_https():
+    with pytest.raises(ValueError):
+        bfl.BFLClient("k", base_url="https://attacker.example")
+    with pytest.raises(ValueError):
+        bfl.BFLClient("k", base_url="http://api.bfl.ai")
+
+
+def test_eu_refusal_cannot_be_bypassed_with_a_base_url(monkeypatch):
+    monkeypatch.setenv("BFL_BASE_URL", "https://api.eu.bfl.ai")
+    with pytest.raises(bfl.RegionError):
+        bfl.BFLClient("k")  # default model flux-3.1-image
+    assert bfl.BFLClient("k", model="flux-2-klein-9b").base_url == "https://api.eu.bfl.ai"

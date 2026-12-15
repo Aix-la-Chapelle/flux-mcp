@@ -6,11 +6,11 @@ An MCP server that lets AI agents (Claude, Cursor or any other MCP client) gener
 images with the [Black Forest Labs FLUX API](https://docs.bfl.ai), with the guardrails a paid
 API needs when an agent is the one calling it.
 
-> **Status (0.3.0):** `check_credits`, `generate_image` and `edit_image` ran live in Claude
+> **Status (0.4.0):** `check_credits`, `generate_image` and `edit_image` ran live in Claude
 > Code (2.1.347, Linux) against the BFL API on 15 December 2026, with version 0.1.0;
-> `list_images` only reads the local manifest. 34 automated tests run against a mocked API.
-> The live runs and an independent review led to the changes in 0.2 and 0.3; see
-> [What the live runs showed](#what-the-live-runs-showed).
+> `list_images` only reads the local manifest. Versions 0.2 to 0.4 came out of those live runs
+> and two independent reviews; they are covered by 43 automated tests against a mocked API,
+> not by a new live run. See [What the live runs showed](#what-the-live-runs-showed).
 
 ## Why guardrails
 
@@ -20,11 +20,11 @@ trusted to avoid that on its own, so the server enforces it:
 
 | Risk | What the server does |
 |---|---|
-| Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`), checked before every paid call. Each task counts with its settled cost if the API returns one, otherwise with the cost in the submit response; a task that fails after it was submitted still counts (except moderation, which BFL documents as not charged). The drop in the account balance is a second check, and the budget counts whichever total is larger. |
-| Charging twice | A submit is retried only when it cannot have created a task: a rate limit (429) or a connection that was never made. After a read timeout or a server error the task may exist, so the server stops, tells the user to check the dashboard, and refuses further paid calls in that session. |
+| Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`), checked before every paid call, plus a size limit per image (`FLUX_MCP_MAX_MP`, default 4.2 MP) that caps what a single call can cost. Each task counts with its settled cost if the API returns one, otherwise with the cost in the submit response. A task that fails after it was submitted still counts, except moderation: BFL's pricing page says "Failed or moderated requests are not charged". The drop in the account balance is a second check (top-ups are taken into account), and the budget counts whichever total is larger. |
+| Charging twice | A submit is retried only when it cannot have created a task: a rate limit (429) or a connection that was never made. After a read timeout or a server error the task may exist, so the server stops, tells the user to check the dashboard, and refuses further paid calls in that session. This puts safety before availability: BFL's error docs suggest retrying a 503 after a moment, but without an idempotency key the server cannot tell whether the first attempt created a task. |
 | Uploading private files | `edit_image` reads local files only from the output folder and folders listed in `FLUX_MCP_INPUT_DIRS`, and accepts only https URLs. Any other path is refused. |
-| Data location | Endpoint `global`, `eu` or `us` per call or per server. `eu` is refused for models BFL does not yet host in EU/EEA regions (FLUX 3.1, per its integration guide). Every result records the endpoint used and the hosts that processed and delivered it. |
-| Leaking the API key | The key can live in its own file (`BFL_API_KEY_FILE`), so the MCP client's config holds only a path; a key file that other users can read is refused, as SSH does. The key is sent only to BFL hosts (`*.bfl.ai`) over https, even if a response names another host; result downloads use a separate HTTP client without it, and request URLs are not logged. |
+| Data location | Endpoint `global`, `eu` or `us` per call or per server. The EU endpoint is refused for models BFL does not yet host in EU/EEA regions (FLUX 3.1, per its integration guide); the check looks at the actual endpoint URL, so `BFL_BASE_URL` cannot route around it. Every result records the endpoint used and the hosts that processed and delivered it. |
+| Leaking the API key | The key can live in its own file (`BFL_API_KEY_FILE`), so the MCP client's config holds only a path; a key file that other users can read is refused, as SSH does. The key is sent only to BFL hosts (`*.bfl.ai`) over https: the base URL, including one set with `BFL_BASE_URL`, must be such a host, and so must every polling URL a response names. Result downloads use a separate HTTP client without the key, and request URLs are not logged. |
 | Retrying blocked prompts | Moderation, auth, credit and validation errors come back as plain instructions: what happened and what to do next. |
 
 ## Tools
@@ -46,7 +46,7 @@ git clone https://github.com/Aix-la-Chapelle/flux-mcp.git
 cd flux-mcp
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest -q            # 34 tests, no API key or credits needed
+pytest -q            # 43 tests, no API key or credits needed
 ```
 
 Store the API key in a file only you can read. The key is typed hidden and never shows up
@@ -93,6 +93,7 @@ model in `FLUX_MCP_MODEL`; BFL's integration guide names FLUX 3 and FLUX.2 as ex
 | `FLUX_MCP_MODEL` | `flux-3.1-image` | Default model endpoint |
 | `FLUX_MCP_MODE` | `fast` | Mode for the default model when the request sets none: `fast`, `quality`, or `none` for the API's default (quality) |
 | `FLUX_MCP_RESOLUTION` | `1MP` | Resolution for the default model when the request sets no size; `auto` leaves it to the API |
+| `FLUX_MCP_MAX_MP` | `4.2` | Largest image one call may request, in megapixels (`none` for no limit). `auto` and other unknown sizes count as 4K (16.8 MP) |
 
 ## Example
 
@@ -114,51 +115,59 @@ model in `FLUX_MCP_MODEL`; BFL's integration guide names FLUX 3 and FLUX.2 as ex
 | `edit_image` on a file outside the allowed folders | Refused by the server; nothing sent, nothing charged |
 
 The client ran in auto mode, so it did not ask before paid calls; the server's limits applied
-regardless. Four things came out of it, measured afterwards with
-[`flux-mcp-cost-check`](#measuring-cost-yourself):
+regardless. Five things came out of it, measured afterwards with
+[`flux-mcp-cost-check`](#measuring-cost-yourself) on `flux-3.1-image`, one call at a time on
+an otherwise idle account, with one prompt at 16:9:
 
-**1. With `resolution: auto`, the submit response quotes the 4K price.** The API reference
-describes the `cost` in the submit response as "Cost in credits for this request". For
-`flux-3.1-image` at 16:9, one call at a time on the same account:
+**1. The settled cost was not returned.** The `get_result` reference documents a response
+variant with a `cost` field, "Settled cost in credits for this request". For FLUX 3 Video,
+BFL's release notes (4 August 2026) describe the same design: the final polling response
+includes the settled cost. For images, none of the 8 calls that checked for it returned one,
+including 4 that read the result again after the charge had appeared in the balance. Without
+it, the only per-task figure is the one in the submit response.
 
-| `resolution` | Mode | Calls | `cost` in submit response | Charged (balance drop) | Image size |
-|---|---|---|---|---|---|
-| not set (`auto`, the default) | fast | 9 | 5.5 | 0.75 | 1.0 MP (measured in 1 call) |
-| not set (`auto`, the default) | quality | 8 | 14 | 1.5 | 1.0 MP (measured in 1 call) |
-| `1MP` | fast | 1 | 0.75 | 0.75 | 1.0 MP (`output_mp`) |
-| `1MP` | quality | 1 | 1.5 | 1.5 | 1.0 MP (`output_mp`) |
-| `2MP` | fast | 1 | 1.2 | 1.2 | 2.0 MP (measured) |
-| `4k` | fast | 1 | 5.5 | 5.5 | 16.8 MP (measured) |
+**2. With `resolution: auto`, the submit figure is the 4K price.** The API reference describes
+the `cost` in the submit response as "Cost in credits for this request".
 
-With an explicit resolution, the quote and the charge were identical: 1.2 credits is the
-discounted fast price of BFL's 1.5K tier (about 2 MP), 5.5 the 4K price. With `auto`, the
-quote was exactly the 4K price (5.5 fast, 14 quality), while the images came out at 1 MP and
-were charged the 1 MP price (0.75 and 1.5). For the first 13 calls, the dashboard's usage
-export shows the same charges. Why `auto` quotes the top tier is not documented; an upper
-bound quoted before the size is chosen is the obvious reading, but only BFL can confirm it.
-`get_result` documents a settled cost ("Settled cost in credits for this request"), but none
-of the 8 calls that checked for it returned one, including 4 that read the result again after
-the charge had appeared in the balance. Since 0.3.0 the server sends `resolution: 1MP` for the
+| `resolution` | Mode | Calls | `cost` in submit response | Charged (balance drop) | `output_mp` in submit response | Image size measured |
+|---|---|---|---|---|---|---|
+| not set (`auto`, the default) | fast | 9 | 5.5 | 0.75 | none | 1.0 MP (1 call) |
+| not set (`auto`, the default) | quality | 8 | 14 | 1.5 | none | 1.0 MP (1 call) |
+| `1MP` | fast | 1 | 0.75 | 0.75 | 1.0 | not measured |
+| `1MP` | quality | 1 | 1.5 | 1.5 | 1.0 | not measured |
+| `2MP` | fast | 1 | 1.2 | 1.2 | 2.0 | 2.0 MP |
+| `4k` | fast | 1 | 5.5 | 5.5 | 16.8 | 16.8 MP |
+
+With an explicit resolution, the figure and the charge were identical, and both match BFL's
+pricing page during the launch discount (1.2 credits is the 1.5K tier, about 2 MP; 5.5 the 4K
+tier). With `auto`, the figure was exactly the 4K price (5.5 fast, 14 quality) and the
+response gave no output size; the images that were measured came out at 1 MP, and every
+`auto` call was charged the 1 MP price. For the first 13 calls, the dashboard's usage export
+shows the same charges. So the billing was right; what is undocumented is the meaning of the
+submit figure with `auto`, most likely an upper bound quoted before the size is chosen (my
+reading; only BFL can confirm it). With one prompt, this does not show what `auto` does for
+prompts that call for larger images. Since 0.3.0 the server sends `resolution: 1MP` for the
 default model unless the request sets a size, and prefers the settled cost whenever the API
 returns it.
 
-**2. The balance shows a charge 67 to 85 seconds later.** In all 21 measured calls,
+**3. The balance shows a charge 67 to 85 seconds later.** In all 21 measured calls,
 `/v1/credits` first showed the charge 67 to 85 seconds after the image was delivered, polled
 every 10 seconds (so the true delay is up to 10 seconds shorter). A first version compared the
 balance right before and after each call and saw "0 charged" every time. The balance is
 therefore only a session-level safety net, not a per-call measurement.
 
-**3. Agents leave the defaults alone.** As documented, a request without `mode` runs as
+**4. Agents leave the defaults alone.** As documented, a request without `mode` runs as
 quality, and without `resolution` as `auto`. An agent rarely sets either, so the server sets
 fast and 1MP for the default model unless the request says otherwise. In the
 [upfitter-visualizer evaluation](https://github.com/Aix-la-Chapelle/upfitter-visualizer/blob/main/EVALUATION.md),
 fast and quality were hard to tell apart at 1 MP, and fast costs half.
 
-**4. The EU endpoint accepted FLUX 3.1.** The demo used `api.eu.bfl.ai` with `flux-3.1-image`.
+**5. The EU endpoint accepted FLUX 3.1.** The demo used `api.eu.bfl.ai` with `flux-3.1-image`.
 The requests completed, processed and delivered by hosts named `isr`, although BFL's
-integration guide says FLUX 3.1 is not yet hosted in EU/EEA regions. A user who sets the EU
-endpoint for data residency gets no warning, so since 0.3.0 the server refuses that
-combination and names the alternatives.
+integration guide says FLUX 3.1 is not yet hosted in EU/EEA regions. A hostname shows a
+cluster, not a country, so where `isr` is remains open; but a user who sets the EU endpoint
+for data residency gets no warning. Since 0.3.0 the server refuses that combination and names
+the alternatives.
 
 **And a lesson about testing guardrails:** asked to edit `/etc/hostname`, the model declined on
 its own, so the server check was never reached. Only a request that made the model call the
@@ -174,7 +183,7 @@ pixel size, and the amount charged, by polling the free `/v1/credits` endpoint u
 balance drops and holds.
 
 ```bash
-BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check                        # fast+quality x eu+global x 3, 1MP
+BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check                        # fast+quality x global+us x 3, 1MP
 BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check --regions global --reps 1 --resolution auto
 BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check --modes fast --regions global --reps 1 --resolution 4k
 ```
@@ -211,15 +220,19 @@ dashboard. The model version is left at the API's default.
 ## Limitations
 
 - The budget is checked before each paid call, and a task's cost is known only after it is
-  submitted, so the call that crosses the limit still runs: a session can end up to one task
-  over the budget.
+  submitted, so the call that crosses the limit still runs. The overshoot is at most one image
+  of up to `FLUX_MCP_MAX_MP` megapixels: with the default 4.2 MP, a 2K image, $0.06 at list
+  price in quality mode (half that during the launch discount).
 - A submit whose outcome is unknown (a read timeout or a server error after sending) ends the
-  session's paid calls; restart the server after checking the dashboard.
+  session's paid calls, even where a retry would have been safe; restart the server after
+  checking the dashboard.
 - The balance-based check counts everything charged to the account since the session's first
   call, including other programs using the same account, which makes the budget stricter,
-  not looser.
+  not looser. A charge that settles in several steps is still counted, but late.
 - The list of models not hosted in the EU is taken from BFL's integration guide as of
   15 December 2026 and has to be kept up to date by hand.
+- `bfl.py` is a copy of the client in upfitter-visualizer; fixes are made in both. A shared
+  package would be cleaner.
 - The preview is the full image. For large outputs, set `return_preview: false` and open the
   saved file.
 - The server does not list available models; pass any BFL endpoint name as `model`.
@@ -232,17 +245,20 @@ in the live runs; they test this code, not the API.
 - `tests/test_server.py` runs every tool through a real MCP client connected in-process, with
   the BFL API mocked by `httpx.MockTransport`. It covers: tool listing and annotations; saving
   an image and reporting its cost, endpoint and hosts; settled vs. submit cost; the budget
-  stopping a call before it reaches the API, including after a failure following a submit and
-  when the balance shows more than was reported; no retry of a submit that may have been
+  stopping a call before it reaches the API, including after a failure following a submit, a
+  failed file write, a top-up, and a balance that shows more than was reported; the size limit
+  per image (`4k`, `auto`, large width × height); no retry of a submit that may have been
   accepted (read timeout, 5xx), a retry when no connection was made; parallel calls; the
-  default mode and resolution, for the default model only; `eu` refused for FLUX 3.1; the key
-  never sent to a non-BFL host; `No Card Generated` as a final status; moderation messages; the
-  folder allowlist, including `..` and symlink escapes and `http://` URLs; paths without the
-  home folder; credits; the image list, including an unreadable manifest line; a missing key;
-  and the key file.
-- `tests/test_cost_check.py` runs the cost check against a mocked API whose balance shows each
-  charge late, checks that a charge that never appears is reported as unknown, not as 0, and
-  that `--resolution auto` sends no resolution.
+  default mode and resolution, for the default model only; the EU endpoint refused for
+  FLUX 3.1, also via `BFL_BASE_URL`; base URLs and polling hosts limited to https `*.bfl.ai`; a
+  redirect on download treated as an error; `No Card Generated` as a final status; moderation
+  messages; the folder allowlist, including `..` and symlink escapes and `http://` URLs; paths
+  without the home folder; credits; the image list, including an unreadable manifest line; a
+  missing key; and the key file.
+- `tests/test_cost_check.py` runs the cost check against mocked APIs whose balance shows each
+  charge late, with and without a settled cost; checks that a charge that never appears is
+  reported as unknown, not as 0, that a balance that never settles stops the measurement, that
+  `--resolution auto` sends no resolution, and that image sizes are read correctly.
 - `tests/conftest.py` removes `BFL_*` variables from the environment and blocks real network
   access, so the tests cannot spend credits even with a key loaded in your shell.
 

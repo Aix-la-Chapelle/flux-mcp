@@ -48,6 +48,8 @@ Generates and edits images with the Black Forest Labs FLUX API.
 Every image costs credits, and the session has a credit budget: call check_credits
 before a large batch. Each result reports its cost and the host that processed it.
 Unless the user asks otherwise, the server uses fast mode and resolution 1MP for the default model.
+Requests for images larger than the server's size limit (FLUX_MCP_MAX_MP) are refused; "auto"
+counts as 4K. Ask the user before asking for a larger size.
 Use region "eu" when the user needs processing in the EU; the server refuses "eu" for models
 that BFL does not yet host in the EU/EEA, and says which to use instead. If a request is blocked by
 content moderation, tell the user and suggest a rephrased prompt; do not retry the
@@ -59,7 +61,7 @@ class BudgetExceeded(Exception):
     pass
 
 
-class RegionRefused(Exception):
+class LimitRefused(Exception):
     pass
 
 
@@ -75,6 +77,10 @@ class Settings:
     # Default resolution for the default model; None = the API's default ("auto"). With "auto"
     # the submit response quoted the 4K price, while billing followed the actual output size.
     resolution: str | None = None
+    # Largest image one call may request, in megapixels. Unknown sizes ("auto",
+    # "match_first_image") count as 4K, the size BFL quoted for "auto". Caps the
+    # worst-case cost of a single call, which the budget alone cannot do.
+    max_mp: float | None = 4.2
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -94,7 +100,32 @@ class Settings:
             model=os.environ.get("FLUX_MCP_MODEL", bfl.DEFAULT_MODEL),
             mode=mode if mode in ("fast", "quality") else None,  # type: ignore[arg-type]
             resolution=None if resolution.lower() in ("", "auto", "none") else resolution,
+            max_mp=_max_mp(os.environ.get("FLUX_MCP_MAX_MP", "4.2")),
         )
+
+
+# Megapixels per FLUX 3.1 resolution value (API reference); unknown sizes count as 4K.
+_RESOLUTION_MP = {"1k": 1.05, "2k": 4.19, "4k": 16.78, "hd": 0.92, "fhd": 2.07, "qhd": 3.69, "uhd": 8.29}
+_UNKNOWN_SIZE_MP = 16.78
+
+
+def _max_mp(value: str) -> float | None:
+    value = value.strip().lower()
+    return None if value in ("", "none") else float(value)
+
+
+def requested_mp(params: dict[str, Any]) -> float | None:
+    """Megapixels a request asks for, or None if it does not say (the model's own default)."""
+    width, height = params.get("width"), params.get("height")
+    if width and height:
+        return width * height / 1e6
+    res = params.get("resolution")
+    if res is None:
+        return None
+    res = str(res).strip().lower()
+    if res.endswith("mp") and res[:-2].replace(".", "", 1).isdigit():
+        return float(res[:-2])
+    return _RESOLUTION_MP.get(res, _UNKNOWN_SIZE_MP)  # auto, match_first_image, unknown values
 
 
 def _show(path: Path | str) -> str:
@@ -175,6 +206,10 @@ class Service:
             return
         if self.start_balance is None:
             self.start_balance = balance
+        elif self.last_balance is not None and balance > self.last_balance:
+            # The balance went up (a top-up): move the baseline, so the top-up
+            # does not hide charges made earlier in this session.
+            self.start_balance += balance - self.last_balance
         self.last_balance = balance
 
     def charged(self) -> float | None:
@@ -220,18 +255,19 @@ class Service:
                     images: list[str] | None, **params: Any) -> tuple[dict, bytes]:
         model = model or self.settings.model
         region = region or self.settings.region
-        if region == "eu" and model in bfl.NOT_EU_HOSTED:
-            raise RegionRefused(
-                f"Region eu refused: BFL's integration guide says {model} is not yet hosted in EU/EEA "
-                "regions. For EU/EEA-only processing, use an EU-hosted model (the guide names FLUX 3 "
-                "and FLUX.2); otherwise use region global or us. Ask the user which they need."
-            )
         if model == bfl.DEFAULT_MODEL:  # other models may not accept these parameters
             if params.get("mode") is None and self.settings.mode:
                 params["mode"] = self.settings.mode
             sized = any(params.get(k) is not None for k in ("resolution", "width", "height"))
             if not sized and self.settings.resolution:
                 params["resolution"] = self.settings.resolution
+        mp = requested_mp(params)
+        if self.settings.max_mp is not None and mp is not None and mp > self.settings.max_mp:
+            raise LimitRefused(
+                f"Refused: this request may produce about {mp:g} MP, above this server's limit of "
+                f"{self.settings.max_mp:g} MP per image (FLUX_MCP_MAX_MP). Larger images cost more, up to "
+                "the 4K price. Ask the user before asking for a larger size; \"auto\" counts as 4K."
+            )
         with self._factory(region=region, model=model) as client:
             self.note_balance(_balance(client))  # free call; also catches charges the API under-reports
             self.check_budget()
@@ -244,22 +280,24 @@ class Service:
             except Exception as exc:
                 task = getattr(exc, "task", None)
                 if task is not None and not isinstance(exc, bfl.ModerationError):
-                    # Submitted, then failed: assume it was charged. The docs say moderated
-                    # requests are not charged; anything else counts, to stay on the safe side.
+                    # Submitted, then failed: assume it was charged. BFL's pricing page says
+                    # "Failed or moderated requests are not charged"; moderation is the one case
+                    # the API reports unambiguously, so only that one is left out.
                     cost = float(task.get("cost") or 0)
                     self.spent += cost
                     self.reported += cost
                 raise
             seconds = round(time.monotonic() - started, 2)
+        # Count the task first: it is paid for even if saving the file fails below.
+        # The settled cost from get_result is preferred when the API includes it; with
+        # resolution "auto" the submit cost was the 4K price, not what was charged.
+        task_cost = result.settled_cost if result.settled_cost is not None else result.cost
+        self.spent += float(task_cost or 0)
+        self.reported += float(result.cost or 0)
         ext = _extension(result.image_bytes)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         path = self.settings.output_dir / f"{stamp}-{_slug(prompt)}{ext}"
         path.write_bytes(result.image_bytes)
-        # In live tests the submit cost was several times what the account was charged, so the
-        # settled cost from get_result is preferred when the API includes it.
-        task_cost = result.settled_cost if result.settled_cost is not None else result.cost
-        self.spent += float(task_cost or 0)
-        self.reported += float(result.cost or 0)
         record = {
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "tool": tool,
@@ -325,8 +363,10 @@ def _explain(exc: Exception) -> ToolError:
     """Turn API errors into messages a model can act on."""
     if isinstance(exc, ToolError):
         return exc
-    if isinstance(exc, (BudgetExceeded, RegionRefused)):
+    if isinstance(exc, (BudgetExceeded, LimitRefused)):
         return ToolError(str(exc))
+    if isinstance(exc, bfl.RegionError):
+        return ToolError(f"{exc} Ask the user which they need.")
     if isinstance(exc, bfl.SubmitUncertainError):
         return ToolError(
             f"{exc} Do not retry automatically: tell the user. Further paid calls in this session "
@@ -356,7 +396,7 @@ def _explain(exc: Exception) -> ToolError:
 
 
 def create_server(service: Service) -> MCPServer:
-    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.3.0")
+    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.4.0")
     paid = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
     async def _run(tool: str, prompt: str, preview: bool, **kw: Any) -> list:

@@ -51,7 +51,7 @@ def test_measures_reported_vs_charged_and_the_delay():
     clock = [0.0]
     sleep = lambda s: clock.__setitem__(0, clock[0] + s)
     factory = lambda region: bfl.BFLClient("k", region=region, transport=httpx.MockTransport(api), sleep=lambda _: None)
-    rows = run(factory, ["fast", "quality"], ["eu", "global"], 2, poll=10, max_wait=120,
+    rows = run(factory, ["fast", "quality"], ["global", "us"], 2, poll=10, max_wait=120,
                sleep=sleep, now=lambda: clock[0], log=lambda _: None)
     assert len(rows) == 8
     assert {(r.mode, r.reported_cost, r.settled_cost, r.charged) for r in rows} == {
@@ -70,7 +70,7 @@ def test_timeout_is_reported_not_guessed():
     clock = [0.0]
     sleep = lambda s: clock.__setitem__(0, clock[0] + s)
     factory = lambda region: bfl.BFLClient("k", region=region, transport=httpx.MockTransport(api), sleep=lambda _: None)
-    rows = run(factory, ["fast"], ["eu"], 1, poll=10, max_wait=30, sleep=sleep, now=lambda: clock[0], log=lambda _: None)
+    rows = run(factory, ["fast"], ["global"], 1, poll=10, max_wait=30, sleep=sleep, now=lambda: clock[0], log=lambda _: None)
     assert rows[0].charged is None and rows[0].seconds_to_charge is None
 
 
@@ -93,3 +93,33 @@ def test_image_size_reads_jpeg_and_png():
         Image.new("RGB", (1333, 750)).save(buf, format=fmt)
         assert image_size(buf.getvalue()) == (1333, 750)
     assert image_size(b"not an image") is None
+
+
+def test_without_settled_cost_the_row_says_none():
+    # What the live API did in all 8 checked calls: no settled cost at Ready or later.
+    class NoSettled(LateBalanceAPI):
+        def __call__(self, request):
+            resp = super().__call__(request)
+            if request.url.path == "/v1/get_result":
+                body = resp.json()
+                body.pop("cost", None)
+                return httpx.Response(200, json=body)
+            return resp
+
+    api = NoSettled(lag=1)
+    clock = [0.0]
+    sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+    factory = lambda region: bfl.BFLClient("k", region=region, transport=httpx.MockTransport(api), sleep=lambda _: None)
+    rows = run(factory, ["fast"], ["global"], 1, poll=10, max_wait=60, sleep=sleep, now=lambda: clock[0], log=lambda _: None)
+    assert rows[0].settled_cost is None and rows[0].settled_cost_later is None and rows[0].charged == 0.75
+    assert "no settled cost returned" in summary(rows)
+
+
+def test_a_balance_that_never_settles_stops_the_measurement():
+    import pytest
+    from flux_mcp.cost_check import wait_until_stable
+    values = iter(range(1000, 0, -1))  # keeps moving: something else is spending
+    clock = [0.0]
+    with pytest.raises(RuntimeError, match="did not settle"):
+        wait_until_stable(lambda: float(next(values)), poll=10, max_wait=60,
+                          sleep=lambda s: clock.__setitem__(0, clock[0] + s), now=lambda: clock[0])
