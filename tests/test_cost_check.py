@@ -8,6 +8,7 @@ from flux_mcp import bfl
 from flux_mcp.cost_check import run, summary
 
 JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + (1344).to_bytes(4, "big") + (768).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
 
 
 class LateBalanceAPI:
@@ -41,7 +42,7 @@ class LateBalanceAPI:
             return httpx.Response(200, json={"id": "x", "status": "Ready", "cost": 0.75 if self.bodies[-1]["mode"] == "fast" else 1.5,
                                              "result": {"sample": "https://delivery.eu9.bfl.ai/r.jpg"}})
         if path == "/r.jpg":
-            return httpx.Response(200, content=JPEG)
+            return httpx.Response(200, content=PNG)
         return httpx.Response(404)
 
 
@@ -56,6 +57,8 @@ def test_measures_reported_vs_charged_and_the_delay():
     assert {(r.mode, r.reported_cost, r.settled_cost, r.charged) for r in rows} == {
         ("fast", 5.5, 0.75, 0.75), ("quality", 14.0, 1.5, 1.5)}
     assert all(r.seconds_to_charge == 30 for r in rows)  # third poll at 10 s intervals
+    assert all((r.width, r.height) == (1344, 768) for r in rows)  # measured from the image
+    assert all(r.settled_cost_later == r.settled_cost for r in rows)  # read again after the charge
     assert [b["mode"] for b in api.bodies[:4]] == ["fast", "fast", "quality", "quality"]  # interleaved
     assert all(b["aspect_ratio"] == "16:9" and b["resolution"] == "1MP" for b in api.bodies)
     text = summary(rows)
@@ -79,3 +82,14 @@ def test_auto_resolution_sends_no_resolution():
     rows = run(factory, ["fast"], ["global"], 1, resolution="auto", poll=10, max_wait=60,
                sleep=sleep, now=lambda: clock[0], log=lambda _: None)
     assert "resolution" not in api.bodies[0] and rows[0].resolution == "auto"
+
+
+def test_image_size_reads_jpeg_and_png():
+    from flux_mcp.cost_check import image_size
+    import io
+    from PIL import Image
+    for fmt in ("JPEG", "PNG"):
+        buf = io.BytesIO()
+        Image.new("RGB", (1333, 750)).save(buf, format=fmt)
+        assert image_size(buf.getvalue()) == (1333, 750)
+    assert image_size(b"not an image") is None

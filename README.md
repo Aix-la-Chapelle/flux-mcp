@@ -8,7 +8,7 @@ API needs when an agent is the one calling it.
 
 > **Status (0.3.0):** `check_credits`, `generate_image` and `edit_image` ran live in Claude
 > Code (2.1.347, Linux) against the BFL API on 15 December 2026, with version 0.1.0;
-> `list_images` only reads the local manifest. 33 automated tests run against a mocked API.
+> `list_images` only reads the local manifest. 34 automated tests run against a mocked API.
 > The live runs and an independent review led to the changes in 0.2 and 0.3; see
 > [What the live runs showed](#what-the-live-runs-showed).
 
@@ -46,7 +46,7 @@ git clone https://github.com/Aix-la-Chapelle/flux-mcp.git
 cd flux-mcp
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest -q            # 33 tests, no API key or credits needed
+pytest -q            # 34 tests, no API key or credits needed
 ```
 
 Store the API key in a file only you can read. The key is typed hidden and never shows up
@@ -121,25 +121,29 @@ regardless. Four things came out of it, measured afterwards with
 describes the `cost` in the submit response as "Cost in credits for this request". For
 `flux-3.1-image` at 16:9, one call at a time on the same account:
 
-| `resolution` | Mode | Calls | `cost` in submit response | Charged (balance drop) | `output_mp` in response |
+| `resolution` | Mode | Calls | `cost` in submit response | Charged (balance drop) | Image size |
 |---|---|---|---|---|---|
-| not set (`auto`) | fast | 8 | 5.5 | 0.75 | none |
-| not set (`auto`) | quality | 7 | 14 | 1.5 | none |
-| `1MP` | fast | 1 | 0.75 | 0.75 | 1.0 |
-| `1MP` | quality | 1 | 1.5 | 1.5 | 1.0 |
+| not set (`auto`, the default) | fast | 9 | 5.5 | 0.75 | 1.0 MP (measured in 1 call) |
+| not set (`auto`, the default) | quality | 8 | 14 | 1.5 | 1.0 MP (measured in 1 call) |
+| `1MP` | fast | 1 | 0.75 | 0.75 | 1.0 MP (`output_mp`) |
+| `1MP` | quality | 1 | 1.5 | 1.5 | 1.0 MP (`output_mp`) |
+| `2MP` | fast | 1 | 1.2 | 1.2 | 2.0 MP (measured) |
+| `4k` | fast | 1 | 5.5 | 5.5 | 16.8 MP (measured) |
 
-The figures match BFL's pricing page during the launch discount: 5.5 and 14 credits are the 4K
-prices ($0.055 and $0.14), 0.75 and 1.5 the 1K prices; for the first 13 calls, the dashboard's
-usage export shows the same charges. The two `1MP` calls and two of the `auto` calls ran within
-ten minutes of each other as a direct comparison. According to the API reference, `auto` picks the
-size from the prompt, and with `auto` the submit response gave no output size, so the 4K figure looks
-like an upper bound quoted before the size is known (a conclusion, not documented).
-`get_result` documents a settled cost, but none of the 4 calls that checked for it returned
-one. Since 0.3.0 the server sends `resolution: 1MP` for the default model unless the request
-sets a size, and prefers the settled cost whenever the API returns it.
+With an explicit resolution, the quote and the charge were identical: 1.2 credits is the
+discounted fast price of BFL's 1.5K tier (about 2 MP), 5.5 the 4K price. With `auto`, the
+quote was exactly the 4K price (5.5 fast, 14 quality), while the images came out at 1 MP and
+were charged the 1 MP price (0.75 and 1.5). For the first 13 calls, the dashboard's usage
+export shows the same charges. Why `auto` quotes the top tier is not documented; an upper
+bound quoted before the size is chosen is the obvious reading, but only BFL can confirm it.
+`get_result` documents a settled cost ("Settled cost in credits for this request"), but none
+of the 8 calls that checked for it returned one, including 4 that read the result again after
+the charge had appeared in the balance. Since 0.3.0 the server sends `resolution: 1MP` for the
+default model unless the request sets a size, and prefers the settled cost whenever the API
+returns it.
 
-**2. The balance shows a charge about 80 seconds later.** In all 17 measured calls,
-`/v1/credits` first showed the charge 76 to 85 seconds after the image was delivered, polled
+**2. The balance shows a charge 67 to 85 seconds later.** In all 21 measured calls,
+`/v1/credits` first showed the charge 67 to 85 seconds after the image was delivered, polled
 every 10 seconds (so the true delay is up to 10 seconds shorter). A first version compared the
 balance right before and after each call and saw "0 charged" every time. The balance is
 therefore only a session-level safety net, not a per-call measurement.
@@ -165,12 +169,14 @@ tool showed the server refusing. Guardrails have to be tested with requests that
 `flux-mcp-cost-check` repeats the measurement under fixed conditions: one call at a time, the
 same prompt, aspect ratio and resolution, only mode and region varied, interleaved
 repetitions. For each call it records the cost in the submit response, the settled cost in
-`get_result` if present, the output size, and the amount charged, by polling the free
-`/v1/credits` endpoint until the balance drops and holds.
+`get_result` if present (at "Ready" and again after the charge appears), the image's measured
+pixel size, and the amount charged, by polling the free `/v1/credits` endpoint until the
+balance drops and holds.
 
 ```bash
 BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check                        # fast+quality x eu+global x 3, 1MP
 BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check --regions global --reps 1 --resolution auto
+BFL_API_KEY_FILE=~/.config/flux-mcp/bfl.key flux-mcp-cost-check --modes fast --regions global --reps 1 --resolution 4k
 ```
 
 It shows the expected charge and asks before spending. The balance belongs to the whole

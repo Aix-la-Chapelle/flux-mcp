@@ -101,6 +101,7 @@ class GenerationResult:
     saved_to: Path | None = None
     region: str = "global"
     # Hosts that actually handled the task: evidence of where it was processed.
+    polling_url: str | None = None
     polling_host: str | None = None
     delivery_host: str | None = None
 
@@ -258,6 +259,11 @@ class BFLClient:
                 raise PollTimeoutError(f"task {task.get('id')} still {status!r} after {self.poll_timeout}s")
             self._sleep(self.poll_interval)
 
+    def get_result(self, polling_url: str) -> dict:
+        """One read of a task's result, for example to check its settled cost later."""
+        self._check_trusted(polling_url)
+        return self._send(self._api, "GET", polling_url).json()
+
     def download(self, url: str) -> bytes:
         return self._send(self._files, "GET", url).content
 
@@ -307,6 +313,7 @@ class BFLClient:
             seconds=round(time.monotonic() - start, 2),
             saved_to=saved,
             region=self.region,
+            polling_url=task["polling_url"],
             polling_host=httpx.URL(task["polling_url"]).host,
             delivery_host=httpx.URL(url).host,
         )

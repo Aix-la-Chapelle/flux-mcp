@@ -3,10 +3,11 @@
 Run:  flux-mcp-cost-check                      (defaults: fast+quality x eu+global x 3)
       flux-mcp-cost-check --modes fast --regions eu --reps 2
 
-For every call it records the cost in the submit response and the settled cost in
-get_result (when the API includes it), then polls the free /v1/credits endpoint until
-the balance drops and stays put. That gives the amount charged and how long the balance
-took to show it (to within the poll interval).
+For every call it records the cost in the submit response, the settled cost in get_result
+(when the API includes it), and the real pixel size of the image. Then it polls the free
+/v1/credits endpoint until the balance drops and stays put, which gives the amount charged
+and how long the balance took to show it (to within the poll interval). Finally it reads
+get_result once more, to see whether a settled cost has appeared by then.
 
 Method, so the numbers can be trusted:
 - One call at a time, and the next call starts only after the previous charge has
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import struct
 import statistics
 import sys
 import time
@@ -52,15 +54,40 @@ class Row:
     region: str
     resolution: str
     reported_cost: float | None  # submit response
-    settled_cost: float | None  # get_result, if present
+    settled_cost: float | None  # get_result at Ready, if present
+    settled_cost_later: float | None  # get_result again after the charge showed in the balance
     charged: float | None  # balance drop
     balance_before: float
     balance_after: float | None
     seconds_to_charge: float | None  # when the drop was first seen; true delay is up to one poll interval less
     generation_seconds: float
-    output_mp: float | None
+    output_mp: float | None  # as stated in the submit response
+    width: int | None  # measured from the image file
+    height: int | None
     processed_by: str | None
     task_id: str
+
+
+def image_size(data: bytes) -> tuple[int, int] | None:
+    """Width and height from a JPEG or PNG header, without extra dependencies."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            length = struct.unpack(">H", data[i + 2:i + 4])[0]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                height, width = struct.unpack(">HH", data[i + 5:i + 9])
+                return width, height
+            i += 2 + length
+    return None
 
 
 def wait_for_charge(read: Callable[[], float], before: float, *, poll: float, max_wait: float,
@@ -112,19 +139,28 @@ def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list
             after, delay = wait_for_charge(reader.credits, balance, poll=poll, max_wait=max_wait,
                                            sleep=sleep, now=now)
             charged = round(balance - after, 4) if after is not None else None
+            later = None
+            if result.polling_url:
+                try:
+                    later = reader.get_result(result.polling_url).get("cost")
+                except bfl.BFLError as exc:
+                    log(f"    could not read the result again: {exc}")
+            size = image_size(result.image_bytes)
             row = Row(
                 n=n, time_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 mode=mode, region=region, resolution=resolution, reported_cost=result.cost, settled_cost=result.settled_cost,
-                charged=charged,
+                settled_cost_later=later, charged=charged, width=size[0] if size else None,
+                height=size[1] if size else None,
                 balance_before=balance, balance_after=after, seconds_to_charge=delay,
                 generation_seconds=gen_seconds, output_mp=result.output_mp,
                 processed_by=result.polling_host, task_id=result.task_id,
             )
             rows.append(row)
             out(row)
-            log(f"{n:>2}. {mode:<7} {region:<6} submit {result.cost} · settled {result.settled_cost} · charged "
+            pixels = f"{size[0]}x{size[1]} ({size[0] * size[1] / 1e6:.2f} MP)" if size else "size unknown"
+            log(f"{n:>2}. {mode:<7} {region:<6} submit {result.cost} · settled {result.settled_cost}, later {later} · charged "
                 f"{'?' if charged is None else f'{charged:g}'} · balance moved after "
-                f"{'timeout' if delay is None else f'~{delay:g} s'} · {result.output_mp} MP · {result.polling_host}")
+                f"{'timeout' if delay is None else f'~{delay:g} s'} · {pixels} · {result.polling_host}")
             if after is None:
                 log("    the balance did not move within --max-wait; waiting until it is stable before the next call")
                 after = wait_until_stable(reader.credits, poll=poll, sleep=sleep)
@@ -133,7 +169,7 @@ def run(factory: Callable[[str], bfl.BFLClient], modes: list[str], regions: list
 
 
 def summary(rows: list[Row]) -> str:
-    lines = ["", "mode     region  calls  submit cost   settled cost   charged   output MP   seconds until charge seen (median / max)"]
+    lines = ["", "mode     region  calls  submit cost   settled (at Ready / later)   charged   image MP   seconds until charge seen (median / max)"]
     for mode, region in sorted({(r.mode, r.region) for r in rows}):
         group = [r for r in rows if r.mode == mode and r.region == region]
         def values(attr: str) -> str:
@@ -141,8 +177,10 @@ def summary(rows: list[Row]) -> str:
 
         delays = [r.seconds_to_charge for r in group if r.seconds_to_charge is not None]
         delay = f"{statistics.median(delays):g} / {max(delays):g}" if delays else "n/a"
+        mps = str(sorted({round(r.width * r.height / 1e6, 2) for r in group if r.width and r.height}))
+        settled = f"{values('settled_cost')} / {values('settled_cost_later')}"
         lines.append(f"{mode:<8} {region:<7} {len(group):>5}  {values('reported_cost'):<13} "
-                     f"{values('settled_cost'):<14} {values('charged'):<9} {values('output_mp'):<11} {delay}")
+                     f"{settled:<28} {values('charged'):<9} {mps:<10} {delay}")
     rep = sum(r.reported_cost or 0 for r in rows)
     settled = [r.settled_cost for r in rows if r.settled_cost is not None]
     chg = sum(r.charged or 0 for r in rows)
@@ -174,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
     expected = sum(LIST_PRICE[m] for m in a.modes) * len(a.regions) * a.reps
     print(f"{calls} calls ({', '.join(a.modes)} x {', '.join(a.regions)} x {a.reps}, resolution {a.resolution}), "
           f"expected charge about {expected:g} credits (${expected / 100:.2f}).")
+    if a.resolution.lower() not in ("1mp", "1k", "auto"):
+        print(f"Note: the estimate uses 1 MP prices; resolution {a.resolution} costs more per image "
+              "(see https://bfl.ai/pricing).")
     print("Nothing else may use this BFL account during the run: the balance is shared.")
     if not a.yes and input("Start? [y/N] ").strip().lower() != "y":
         return 1
