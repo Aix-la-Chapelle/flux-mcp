@@ -10,8 +10,8 @@ API needs when an agent is the one calling it.
 > (2.1.347, Linux) against the BFL API; `list_images` only reads the local manifest. All four
 > tools and the cost check are covered by 20 automated tests with the API mocked. The live run
 > found what the mocks could not: the API reports a cost several times higher than it charges,
-> the balance shows a charge about 80 seconds late, and a request without `mode` is billed as
-> quality. The server handles all three; see [Live demo](#live-demo-in-claude-code).
+> and the balance shows a charge about 80 seconds late. The server handles both, and uses fast
+> mode unless asked otherwise; see [Live demo](#live-demo-in-claude-code).
 
 ## Why guardrails
 
@@ -127,8 +127,9 @@ auto mode, so it did not ask before paid calls; the server's limits applied rega
 | `edit_image` on that image: "add a refrigeration unit, keep everything else" | The model reported the same van with the unit added, and flagged small label-like marks on the unit as possible branding |
 | `edit_image` on a file outside the allowed folders | Refused by the server; nothing sent, nothing charged |
 
-**Finding 1: reported cost vs. amount charged.** The `cost` in the API's response was several
-times what the account was charged. First seen in the demo, then measured with
+**Finding 1: reported cost vs. amount charged.** The API reference describes the `cost` in the
+submit response as "Cost in credits for this request". It was several times what the account
+was charged. First seen in the demo, then measured with
 [`flux-mcp-cost-check`](#measuring-cost-yourself): 13 calls on 15 December 2026, one at a
 time, same prompt, 16:9 (about 1 MP), `flux-3.1-image`:
 
@@ -139,8 +140,9 @@ time, same prompt, 16:9 (about 1 MP), `flux-3.1-image`:
 | quality | eu | 3 | 14 | 1.5 |
 | quality | global | 3 | 14 | 1.5 |
 
-13 of 13 calls showed the same gap, on both endpoints. The charges match the per-image prices
-in the dashboard's usage export. In earlier runs of the same model and client code through
+13 of 13 calls showed the same gap, on both endpoints. The charges match the discounted 1 MP
+prices in BFL's release notes and the dashboard's usage export; the reported figures match no
+documented price. In earlier runs of the same model and client code through
 [upfitter-visualizer](https://github.com/Aix-la-Chapelle/upfitter-visualizer) (13 and 14
 December), the reported cost matched the charge.
 
@@ -152,9 +154,9 @@ measured per session (balance at the first call minus the latest balance) and sh
 `check_credits`; right after a call it says "no charge visible in the balance yet" instead
 of 0. The budget counts the larger of the reported total and the charged total.
 
-**Finding 3: no mode means quality.** A request without `mode` was billed as quality. An
-agent rarely asks for a mode, so since 0.2.0 the server uses fast for the default model
-unless the request says otherwise (`FLUX_MCP_MODE`). In the
+**Finding 3: agents leave the mode at its default.** As the API reference documents, a request
+without `mode` runs, and is billed, as quality. An agent rarely sets a mode, so since 0.2.0 the
+server uses fast for the default model unless the request says otherwise (`FLUX_MCP_MODE`). In the
 [upfitter-visualizer evaluation](https://github.com/Aix-la-Chapelle/upfitter-visualizer/blob/main/EVALUATION.md),
 fast and quality were hard to tell apart at 1 MP, and fast costs half.
 
