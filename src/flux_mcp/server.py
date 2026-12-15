@@ -1,0 +1,315 @@
+"""MCP server that gives AI agents FLUX image generation, with guardrails.
+
+Tools: generate_image, edit_image, check_credits, list_images.
+
+Guardrails an agent cannot talk its way around:
+- a credit budget per server session (FLUX_MCP_MAX_CREDITS),
+- an explicit processing region (global / eu / us),
+- an allowlist of folders that edit_image may read from, so local files can
+  only be uploaded to the API from folders the user chose,
+- errors that tell the model what happened and what to do next.
+
+stdout belongs to the MCP protocol on the stdio transport: log to stderr only.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+import anyio
+import httpx
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from . import bfl
+
+log = logging.getLogger("flux_mcp")
+# httpx logs every request URL at INFO, including signed result URLs that work without a key.
+# Keep them out of terminals and client log files, however the server is started.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+Region = Literal["global", "eu", "us"]
+Mode = Literal["quality", "fast"]
+
+INSTRUCTIONS = """\
+Generates and edits images with the Black Forest Labs FLUX API.
+Every image costs credits, and the session has a credit budget: call check_credits
+before a large batch. Each result reports its cost and the host that processed it.
+Use region "eu" when the user needs processing in the EU. If a request is blocked by
+content moderation, tell the user and suggest a rephrased prompt; do not retry the
+same prompt. edit_image only reads local files from the folders the user allowed.
+"""
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+@dataclass
+class Settings:
+    api_key: str | None = None
+    region: Region | None = None
+    max_credits: float | None = 20.0
+    output_dir: Path = Path("flux-output")
+    input_dirs: list[Path] = field(default_factory=list)
+    model: str = bfl.DEFAULT_MODEL
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        limit = os.environ.get("FLUX_MCP_MAX_CREDITS", "20").strip()
+        dirs = [Path(d).expanduser() for d in os.environ.get("FLUX_MCP_INPUT_DIRS", "").split(os.pathsep) if d]
+        region = os.environ.get("BFL_REGION") or None
+        return cls(
+            api_key=os.environ.get("BFL_API_KEY"),
+            region=region.lower() if region else None,  # type: ignore[arg-type]
+            max_credits=float(limit) if limit and limit.lower() != "none" else None,
+            output_dir=Path(os.environ.get("FLUX_MCP_OUTPUT_DIR", "flux-output")).expanduser(),
+            input_dirs=dirs,
+            model=os.environ.get("FLUX_MCP_MODEL", bfl.DEFAULT_MODEL),
+        )
+
+
+class Service:
+    """Everything the tools share: settings, budget, manifest. Testable without MCP."""
+
+    def __init__(self, settings: Settings, client_factory: Callable[..., bfl.BFLClient] | None = None):
+        self.settings = settings
+        self.spent = 0.0
+        # Paid calls run one at a time: the cost is known only after a request is submitted,
+        # so parallel calls could all pass the budget check and overshoot it together.
+        self._paid = threading.Lock()
+        self._factory = client_factory or self._default_client
+        settings.output_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest = settings.output_dir / "manifest.jsonl"
+
+    def _default_client(self, **kw: Any) -> bfl.BFLClient:
+        # Use only the key from the settings. Without this check the client would fall back
+        # to BFL_API_KEY in the environment, so "no key configured" could still spend credits.
+        if not self.settings.api_key:
+            raise bfl.AuthError("No API key configured for this server.")
+        return bfl.BFLClient(self.settings.api_key, **kw)
+
+    # -- guardrails -------------------------------------------------------
+    def check_budget(self) -> None:
+        limit = self.settings.max_credits
+        if limit is not None and self.spent >= limit:
+            raise BudgetExceeded(
+                f"Session budget reached: {self.spent:g} of {limit:g} credits spent. "
+                "Ask the user before continuing; they can raise FLUX_MCP_MAX_CREDITS and restart the server."
+            )
+
+    def resolve_input(self, image: str) -> str:
+        """URLs pass through. Local files must sit inside an allowed folder."""
+        if image.startswith(("http://", "https://")):
+            return image
+        path = Path(image).expanduser().resolve()
+        allowed = [self.settings.output_dir.resolve(), *(d.resolve() for d in self.settings.input_dirs)]
+        if not any(path.is_relative_to(root) for root in allowed):
+            raise ToolError(
+                f"Refused to read {path}: it is outside the allowed folders "
+                f"({', '.join(str(a) for a in allowed)}). Ask the user to add its folder to "
+                "FLUX_MCP_INPUT_DIRS, or pass an https URL."
+            )
+        if not path.is_file():
+            raise ToolError(f"No such file: {path}")
+        return str(path)
+
+    # -- the work ---------------------------------------------------------
+    def run(self, tool: str, prompt: str, *, model: str | None, region: Region | None,
+            images: list[str] | None = None, **params: Any) -> tuple[dict, bytes]:
+        with self._paid:
+            return self._run_locked(tool, prompt, model=model, region=region, images=images, **params)
+
+    def _run_locked(self, tool: str, prompt: str, *, model: str | None, region: Region | None,
+                    images: list[str] | None, **params: Any) -> tuple[dict, bytes]:
+        self.check_budget()
+        model = model or self.settings.model
+        region = region or self.settings.region
+        with self._factory(region=region, model=model) as client:
+            started = time.monotonic()
+            result = client.generate(prompt, images=images, **params)
+        ext = _extension(result.image_bytes)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        path = self.settings.output_dir / f"{stamp}-{_slug(prompt)}{ext}"
+        path.write_bytes(result.image_bytes)
+        cost = float(result.cost or 0)
+        self.spent += cost
+        record = {
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "tool": tool,
+            "model": model,
+            "prompt": prompt,
+            "params": {k: v for k, v in params.items() if v is not None},
+            "file": str(path),
+            "cost": result.cost,
+            "seconds": round(time.monotonic() - started, 2),
+            "region": result.region,
+            "processed_by": result.polling_host,
+            "delivered_by": result.delivery_host,
+            "task_id": result.task_id,
+        }
+        with self.manifest.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+        return record, result.image_bytes
+
+    def summary(self, record: dict) -> str:
+        limit = self.settings.max_credits
+        budget = f"{self.spent:g} of {limit:g}" if limit is not None else f"{self.spent:g} (no limit)"
+        return (
+            f"Saved {record['file']}\n"
+            f"cost: {record['cost']} credits · session spend: {budget} credits\n"
+            f"region: {record['region']} · processed by {record['processed_by']} · "
+            f"delivered by {record['delivered_by']} · {record['seconds']} s"
+        )
+
+
+def _slug(text: str, n: int = 40) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:n].strip("-") or "image"
+
+
+def _extension(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ".bin"
+
+
+def _explain(exc: Exception) -> ToolError:
+    """Turn API errors into messages a model can act on."""
+    if isinstance(exc, ToolError):
+        return exc
+    if isinstance(exc, BudgetExceeded):
+        return ToolError(str(exc))
+    if isinstance(exc, bfl.ModerationError):
+        reasons = ", ".join(exc.reasons) or "no reason given"
+        return ToolError(
+            f"Blocked by content moderation ({exc.stage}; {reasons}). No image was saved. "
+            "Tell the user, and suggest a rephrased prompt instead of retrying the same one."
+        )
+    if isinstance(exc, bfl.AuthError):
+        return ToolError("The API key was rejected or is missing. The user needs to set BFL_API_KEY for this server.")
+    if isinstance(exc, bfl.InsufficientCreditsError):
+        return ToolError("The BFL account is out of credits. The user needs to top up in the BFL dashboard.")
+    if isinstance(exc, bfl.RequestValidationError):
+        return ToolError(
+            f"The API rejected the parameters ({exc}). Parameters differ per model: "
+            "remove the ones this model does not support and try again."
+        )
+    if isinstance(exc, (bfl.BFLError, httpx.HTTPError, ValueError)):
+        return ToolError(f"Image generation failed: {exc}")
+    raise exc
+
+
+def create_server(service: Service) -> MCPServer:
+    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.1.0")
+    paid = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+
+    async def _run(tool: str, prompt: str, preview: bool, **kw: Any) -> list:
+        try:
+            record, data = await anyio.to_thread.run_sync(lambda: service.run(tool, prompt, **kw))
+        except Exception as exc:  # noqa: BLE001 - mapped to a ToolError or re-raised
+            raise _explain(exc) from exc
+        out: list = [service.summary(record)]
+        if preview:
+            out.append(Image(data=data, format=Path(record["file"]).suffix.lstrip(".").replace("jpg", "jpeg")))
+        return out
+
+    @server.tool(annotations=paid, structured_output=False)
+    async def generate_image(
+        prompt: str,
+        aspect_ratio: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        mode: Mode | None = None,
+        seed: int | None = None,
+        output_format: Literal["jpeg", "png"] | None = None,
+        model: str | None = None,
+        region: Region | None = None,
+        return_preview: bool = True,
+    ) -> list:
+        """Generate an image from a text prompt. Costs credits.
+
+        Leave optional parameters empty to use the model's defaults; parameters differ per
+        model (for example FLUX.2 Klein takes width/height and seed). region "eu" keeps
+        processing in EU regions. The image is saved to the output folder.
+        """
+        return await _run(
+            "generate_image", prompt, return_preview, model=model, region=region,
+            aspect_ratio=aspect_ratio, width=width, height=height, mode=mode, seed=seed,
+            output_format=output_format,
+        )
+
+    @server.tool(annotations=paid, structured_output=False)
+    async def edit_image(
+        prompt: str,
+        image: str,
+        mode: Mode | None = None,
+        output_format: Literal["jpeg", "png"] | None = None,
+        model: str | None = None,
+        region: Region | None = None,
+        return_preview: bool = True,
+    ) -> list:
+        """Edit an existing image with a text instruction. Costs credits.
+
+        image is an https URL, or a local file inside an allowed folder (the output folder,
+        or a folder listed in FLUX_MCP_INPUT_DIRS). Other local paths are refused.
+        """
+        source = service.resolve_input(image)
+        return await _run(
+            "edit_image", prompt, return_preview, model=model, region=region,
+            images=[source], mode=mode, output_format=output_format,
+        )
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+    async def check_credits(region: Region | None = None) -> str:
+        """Show the account's remaining credits and this session's spend and budget. Free."""
+        try:
+            def remaining() -> float:
+                with service._factory(region=region or service.settings.region, model=service.settings.model) as c:
+                    return c.credits()
+            left = await anyio.to_thread.run_sync(remaining)
+        except Exception as exc:  # noqa: BLE001
+            raise _explain(exc) from exc
+        limit = service.settings.max_credits
+        budget = f"{limit:g}" if limit is not None else "no limit"
+        return f"account: {left:g} credits left · session: {service.spent:g} spent, budget {budget}"
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    async def list_images(limit: int = 10) -> str:
+        """List the most recent images this server created, newest first, with cost and region."""
+        if not service.manifest.exists():
+            return "No images yet."
+        lines = service.manifest.read_text(encoding="utf-8").splitlines()[-max(1, min(limit, 100)):]
+        rows = [json.loads(line) for line in reversed(lines)]
+        return "\n".join(
+            f"{r['time']} · {r['tool']} · {r['cost']} credits · {r['region']}/{r['processed_by']} · {r['file']}"
+            for r in rows
+        )
+
+    return server
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s: %(message)s")
+    settings = Settings.from_env()
+    if not settings.api_key:
+        log.warning("BFL_API_KEY is not set: tools will report an authentication error")
+    create_server(Service(settings)).run()
+
+
+if __name__ == "__main__":
+    main()

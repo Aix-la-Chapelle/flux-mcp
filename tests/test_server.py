@@ -1,0 +1,168 @@
+"""End-to-end tests through a real MCP client, with the BFL API mocked."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from mcp import Client
+
+from flux_mcp import bfl
+from flux_mcp.server import Service, Settings, create_server
+
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
+
+
+class FakeBFL:
+    """Mock of the BFL API: submit, poll (on a regional host), download, credits."""
+
+    def __init__(self, status: str = "Ready", cost: float = 0.75):
+        self.status = status
+        self.cost = cost
+        self.bodies: list[dict] = []
+        self.hosts: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.hosts.append(request.url.host)
+        path = request.url.path
+        if request.method == "POST" and path.startswith("/v1/"):
+            self.bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={
+                "id": "t1", "cost": self.cost,
+                "polling_url": "https://api.eu9.bfl.ai/v1/get_result?id=t1",
+            })
+        if path == "/v1/get_result":
+            if self.status == "Ready":
+                return httpx.Response(200, json={"status": "Ready", "result": {"sample": "https://delivery.eu9.bfl.ai/r.jpg"}})
+            return httpx.Response(200, json={"status": self.status, "details": {"Moderation Reasons": ["Sexual"]}})
+        if path == "/r.jpg":
+            assert "x-key" not in request.headers  # the key never goes to the delivery host
+            return httpx.Response(200, content=JPEG)
+        if path == "/v1/credits":
+            return httpx.Response(200, json={"credits": 123.5})
+        return httpx.Response(404)
+
+
+def make_server(tmp_path: Path, fake: FakeBFL, **settings) -> tuple:
+    s = Settings(api_key="test-key", output_dir=tmp_path / "out", **settings)
+    factory = lambda **kw: bfl.BFLClient(s.api_key, transport=httpx.MockTransport(fake), sleep=lambda _: None, **kw)
+    service = Service(s, client_factory=factory)
+    return create_server(service), service
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+async def test_lists_four_tools_with_annotations(tmp_path):
+    server, _ = make_server(tmp_path, FakeBFL())
+    async with Client(server) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+    assert set(tools) == {"generate_image", "edit_image", "check_credits", "list_images"}
+    assert tools["check_credits"].annotations.read_only_hint is True
+    assert tools["generate_image"].annotations.read_only_hint is False
+
+
+@pytest.mark.anyio
+async def test_generate_saves_image_reports_cost_and_region(tmp_path):
+    fake = FakeBFL()
+    server, service = make_server(tmp_path, fake, region="eu")
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "A red bicycle", "aspect_ratio": "16:9"})
+    assert not result.is_error
+    text, image = result.content
+    assert "cost: 0.75 credits" in text.text
+    assert "processed by api.eu9.bfl.ai" in text.text
+    assert image.type == "image" and image.mime_type == "image/jpeg"
+    assert fake.hosts[0] == "api.eu.bfl.ai"  # region eu -> EU endpoint
+    assert fake.bodies[0] == {"prompt": "A red bicycle", "aspect_ratio": "16:9"}  # no empty params sent
+    saved = list((tmp_path / "out").glob("*-a-red-bicycle.jpg"))
+    assert len(saved) == 1 and saved[0].read_bytes() == JPEG
+    record = json.loads(service.manifest.read_text().splitlines()[0])
+    assert record["region"] == "eu" and record["cost"] == 0.75
+
+
+@pytest.mark.anyio
+async def test_budget_stops_further_generation(tmp_path):
+    fake = FakeBFL(cost=1.5)
+    server, _ = make_server(tmp_path, fake, max_credits=1.0)
+    async with Client(server) as client:
+        first = await client.call_tool("generate_image", {"prompt": "one"})
+        second = await client.call_tool("generate_image", {"prompt": "two"})
+    assert not first.is_error
+    assert second.is_error and "Session budget reached" in second.content[0].text
+    assert len(fake.bodies) == 1  # the second request never reached the API
+
+
+@pytest.mark.anyio
+async def test_moderation_becomes_actionable_message(tmp_path):
+    server, _ = make_server(tmp_path, FakeBFL(status="Request Moderated"))
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "something"})
+    assert result.is_error
+    message = result.content[0].text
+    assert "content moderation" in message and "rephrased prompt" in message
+
+
+@pytest.mark.anyio
+async def test_edit_refuses_files_outside_allowed_folders(tmp_path):
+    secret = tmp_path / "secret.jpg"
+    secret.write_bytes(JPEG)
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("edit_image", {"prompt": "make it blue", "image": str(secret)})
+    assert result.is_error and "outside the allowed folders" in result.content[0].text
+    assert fake.bodies == []  # nothing was uploaded
+
+
+@pytest.mark.anyio
+async def test_edit_accepts_files_in_allowed_folder(tmp_path):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    photo = inputs / "photo.jpg"
+    photo.write_bytes(JPEG)
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake, input_dirs=[inputs])
+    async with Client(server) as client:
+        result = await client.call_tool("edit_image", {"prompt": "make it blue", "image": str(photo), "return_preview": False})
+    assert not result.is_error and len(result.content) == 1
+    assert fake.bodies[0]["images"]  # the image was sent as input
+
+
+@pytest.mark.anyio
+async def test_check_credits_and_list_images(tmp_path):
+    server, _ = make_server(tmp_path, FakeBFL(), max_credits=10)
+    async with Client(server) as client:
+        await client.call_tool("generate_image", {"prompt": "a lamp"})
+        credits = await client.call_tool("check_credits", {})
+        listing = await client.call_tool("list_images", {})
+    assert "123.5 credits left" in credits.content[0].text
+    assert "0.75 spent, budget 10" in credits.content[0].text
+    assert "generate_image" in listing.content[0].text and "a-lamp" in listing.content[0].text
+
+
+@pytest.mark.anyio
+async def test_missing_api_key_is_explained(tmp_path):
+    s = Settings(api_key=None, output_dir=tmp_path / "out")
+    server = create_server(Service(s))
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "x"})
+    assert result.is_error and "BFL_API_KEY" in result.content[0].text
+
+
+@pytest.mark.anyio
+async def test_parallel_calls_overshoot_budget_by_at_most_one_image(tmp_path):
+    import anyio
+
+    fake = FakeBFL(cost=1.5)
+    server, service = make_server(tmp_path, fake, max_credits=1.0)
+    async with Client(server) as client:
+        async with anyio.create_task_group() as tg:
+            for i in range(4):
+                tg.start_soon(client.call_tool, "generate_image", {"prompt": f"p{i}"})
+    assert len(fake.bodies) == 1 and service.spent == 1.5
