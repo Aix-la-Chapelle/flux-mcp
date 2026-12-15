@@ -139,7 +139,7 @@ reported cost matched the charge.
 
 **Finding 2: the balance updates a little after each call.** Version 0.2.0 compared the
 balance right before and right after each call and reported "0 charged" for every image,
-while a check a minute later showed the real charge. Since 0.2.1 the charge is measured per
+while a check a few minutes later showed the real charge. Since 0.2.1 the charge is measured per
 session (balance at the first call minus the latest balance) and shown by `check_credits`;
 right after a call it says "no charge visible in the balance yet" instead of 0. The budget
 counts the larger of the reported total and the charged total.
