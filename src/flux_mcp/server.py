@@ -123,7 +123,12 @@ class Service:
 
     def __init__(self, settings: Settings, client_factory: Callable[..., bfl.BFLClient] | None = None):
         self.settings = settings
-        self.spent = 0.0
+        self.spent = 0.0  # sum of the costs the API reported this session
+        # Balance when the session first read it, and the last balance seen. The real charge
+        # is their difference. The balance updates a little after each call, so it is
+        # measured per session, not per call.
+        self.start_balance: float | None = None
+        self.last_balance: float | None = None
         # Paid calls run one at a time: the cost is known only after a request is submitted,
         # so parallel calls could all pass the budget check and overshoot it together.
         self._paid = threading.Lock()
@@ -141,11 +146,28 @@ class Service:
     # -- guardrails -------------------------------------------------------
     def check_budget(self) -> None:
         limit = self.settings.max_credits
-        if limit is not None and self.spent >= limit:
+        if limit is not None and self.counted() >= limit:
             raise BudgetExceeded(
-                f"Session budget reached: {self.spent:g} of {limit:g} credits spent. "
+                f"Session budget reached: {self.counted():g} of {limit:g} credits spent. "
                 "Ask the user before continuing; they can raise FLUX_MCP_MAX_CREDITS and restart the server."
             )
+
+    def note_balance(self, balance: float | None) -> None:
+        if balance is None:
+            return
+        if self.start_balance is None:
+            self.start_balance = balance
+        self.last_balance = balance
+
+    def charged(self) -> float | None:
+        """Credits charged this session as far as the balance shows so far."""
+        if self.start_balance is None or self.last_balance is None:
+            return None
+        return round(max(self.start_balance - self.last_balance, 0.0), 4)
+
+    def counted(self) -> float:
+        """What the budget counts: the larger of reported and charged, so it never stops late."""
+        return max(self.spent, self.charged() or 0.0)
 
     def resolve_input(self, image: str) -> str:
         """URLs pass through. Local files must sit inside an allowed folder."""
@@ -171,27 +193,23 @@ class Service:
 
     def _run_locked(self, tool: str, prompt: str, *, model: str | None, region: Region | None,
                     images: list[str] | None, **params: Any) -> tuple[dict, bytes]:
-        self.check_budget()
         model = model or self.settings.model
         region = region or self.settings.region
         if params.get("mode") is None and self.settings.mode and model == bfl.DEFAULT_MODEL:
             params["mode"] = self.settings.mode  # other models may not accept "mode"
         with self._factory(region=region, model=model) as client:
-            before = _balance(client)
+            self.note_balance(_balance(client))  # free call; also catches charges the API under-reports
+            self.check_budget()
             started = time.monotonic()
             result = client.generate(prompt, images=images, **params)
             seconds = round(time.monotonic() - started, 2)
-            after = _balance(client)
         ext = _extension(result.image_bytes)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         path = self.settings.output_dir / f"{stamp}-{_slug(prompt)}{ext}"
         path.write_bytes(result.image_bytes)
-        reported = float(result.cost or 0)
-        # What the account was actually charged, from the balance before and after.
-        # In live tests the API's reported cost was several times the amount charged,
-        # so both are kept. The budget counts the larger one: it may stop early, never late.
-        charged = round(before - after, 4) if before is not None and after is not None else None
-        self.spent += max(reported, charged or 0.0)
+        # In live tests the reported cost was several times what the account was charged.
+        # The budget counts the larger of the two totals (see counted()).
+        self.spent += float(result.cost or 0)
         record = {
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "tool": tool,
@@ -200,7 +218,6 @@ class Service:
             "params": {k: v for k, v in params.items() if v is not None},
             "file": str(path),
             "cost": result.cost,
-            "charged": charged,
             "seconds": seconds,
             "region": result.region,
             "processed_by": result.polling_host,
@@ -213,11 +230,9 @@ class Service:
 
     def summary(self, record: dict) -> str:
         limit = self.settings.max_credits
-        budget = f"{self.spent:g} of {limit:g}" if limit is not None else f"{self.spent:g} (no limit)"
-        cost = f"{record['cost']} credits"
-        charged = record.get("charged")
-        if charged is not None and charged != record["cost"]:
-            cost += f" reported by the API, {charged:g} charged (balance difference)"
+        counted = self.counted()
+        budget = f"{counted:g} of {limit:g}" if limit is not None else f"{counted:g} (no limit)"
+        cost = f"{record['cost']} credits as reported by the API (check_credits shows what the balance was charged)"
         mode = record["params"].get("mode")
         return (
             f"Saved {_show(record['file'])}" + (f" ({mode} mode)" if mode else "") + "\n"
@@ -277,7 +292,7 @@ def _explain(exc: Exception) -> ToolError:
 
 
 def create_server(service: Service) -> MCPServer:
-    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.2.0")
+    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.2.1")
     paid = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
     async def _run(tool: str, prompt: str, preview: bool, **kw: Any) -> list:
@@ -347,9 +362,20 @@ def create_server(service: Service) -> MCPServer:
             left = await anyio.to_thread.run_sync(remaining)
         except Exception as exc:  # noqa: BLE001
             raise _explain(exc) from exc
+        service.note_balance(left)
         limit = service.settings.max_credits
-        budget = f"{limit:g}" if limit is not None else "no limit"
-        return f"account: {left:g} credits left · session: {service.spent:g} spent, budget {budget}"
+        budget = f"{service.counted():g} of {limit:g}" if limit is not None else "no limit"
+        charged = service.charged()
+        if charged:
+            charge = f"{charged:g} charged so far (balance since this session started; it updates a little after each call)"
+        elif service.spent:
+            charge = "no charge visible in the balance yet (it updates a little after each call; check again shortly)"
+        else:
+            charge = "nothing charged yet"
+        return (
+            f"account: {left:g} credits left · session: {service.spent:g} credits reported by the API, "
+            f"{charge} · budget counts {budget}"
+        )
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
     async def list_images(limit: int = 10) -> str:
@@ -360,7 +386,6 @@ def create_server(service: Service) -> MCPServer:
         rows = [json.loads(line) for line in reversed(lines)]
         return "\n".join(
             f"{r['time']} · {r['tool']} · {r['cost']} credits"
-            + (f" ({r['charged']:g} charged)" if r.get("charged") is not None else "")
             + f" · {r['region']}/{r['processed_by']} · {_show(r['file'])}"
             for r in rows
         )

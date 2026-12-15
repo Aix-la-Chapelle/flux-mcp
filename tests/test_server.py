@@ -145,7 +145,8 @@ async def test_check_credits_and_list_images(tmp_path):
         credits = await client.call_tool("check_credits", {})
         listing = await client.call_tool("list_images", {})
     assert "122.75 credits left" in credits.content[0].text  # 123.5 minus the 0.75 image
-    assert "0.75 spent, budget 10" in credits.content[0].text
+    assert "0.75 charged so far" in credits.content[0].text
+    assert "budget counts 0.75 of 10" in credits.content[0].text
     assert "generate_image" in listing.content[0].text and "a-lamp" in listing.content[0].text
 
 
@@ -200,27 +201,63 @@ def test_missing_key_file_and_env_fallback(tmp_path, monkeypatch):
 # -- added after the first live demo in a real MCP client ----------------------------------
 
 
+class LaggingBFL(FakeBFL):
+    """Like the live API: the balance shows a charge only on the next read."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.pending = 0.0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/credits":
+            shown = self.balance + self.pending  # charges still in flight are not visible yet
+            self.pending = 0.0
+            return httpx.Response(200, json={"credits": shown})
+        if request.method == "POST":
+            self.pending += self.charge
+        return super().__call__(request)
+
+
 @pytest.mark.anyio
-async def test_reports_charged_cost_when_it_differs_from_reported(tmp_path):
-    # Seen live: the API reported 14 credits for an image that cost 1.5 on the account.
-    fake = FakeBFL(cost=14.0, charge=1.5)
-    server, service = make_server(tmp_path, fake)
+async def test_check_credits_shows_reported_and_charged(tmp_path):
+    # Seen live: the API reported 5.5 credits per fast image, the balance lost 0.75.
+    fake = FakeBFL(cost=5.5, charge=0.75)
+    server, service = make_server(tmp_path, fake, max_credits=30)
     async with Client(server) as client:
-        result = await client.call_tool("generate_image", {"prompt": "van"})
-    text = result.content[0].text
-    assert "14.0 credits reported by the API, 1.5 charged (balance difference)" in text
-    record = json.loads(service.manifest.read_text().splitlines()[0])
-    assert record["cost"] == 14.0 and record["charged"] == 1.5
-    assert service.spent == 14.0  # the budget counts the larger figure: early, never late
+        made = await client.call_tool("generate_image", {"prompt": "van"})
+        await client.call_tool("generate_image", {"prompt": "van again"})
+        credits = await client.call_tool("check_credits", {})
+    assert "5.5 credits as reported by the API" in made.content[0].text
+    text = credits.content[0].text
+    assert "11 credits reported by the API, 1.5 charged so far" in text
+    assert "budget counts 11 of 30" in text  # the larger total
 
 
 @pytest.mark.anyio
-async def test_budget_counts_charge_when_it_is_higher(tmp_path):
-    fake = FakeBFL(cost=0.5, charge=2.0)
+async def test_lagging_balance_is_not_read_as_free(tmp_path):
+    # Right after a call the balance has not moved yet: that must not count as "nothing charged".
+    fake = LaggingBFL(cost=5.5, charge=0.75)
     server, service = make_server(tmp_path, fake)
     async with Client(server) as client:
         await client.call_tool("generate_image", {"prompt": "van"})
-    assert service.spent == 2.0
+        early = await client.call_tool("check_credits", {})
+        later = await client.call_tool("check_credits", {})
+    assert "no charge visible in the balance yet" in early.content[0].text
+    assert "0.75 charged so far" in later.content[0].text
+    assert service.counted() == 5.5  # the reported cost still counts while the balance lags
+
+
+@pytest.mark.anyio
+async def test_budget_catches_charges_higher_than_reported(tmp_path):
+    # If the API ever under-reported, the balance would still stop the session.
+    fake = FakeBFL(cost=0.5, charge=2.0)
+    server, _ = make_server(tmp_path, fake, max_credits=1.5)
+    async with Client(server) as client:
+        first = await client.call_tool("generate_image", {"prompt": "one"})
+        second = await client.call_tool("generate_image", {"prompt": "two"})
+    assert not first.is_error
+    assert second.is_error and "Session budget reached: 2 of 1.5" in second.content[0].text
+    assert len(fake.bodies) == 1  # reported spend was only 0.5, the balance stopped it
 
 
 @pytest.mark.anyio

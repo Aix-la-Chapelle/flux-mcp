@@ -8,9 +8,9 @@ API needs when an agent is the one calling it.
 
 > Status: `check_credits`, `generate_image` and `edit_image` ran live in Claude Code (2.1.347,
 > Linux) against the BFL API via the EU endpoint; `list_images` reads only the local manifest.
-> All four are covered by 17 automated tests with the API mocked. The live run found
-> two things the mocked tests could not: the API's reported cost differed from the amount
-> charged, and the API's default mode is quality. Both are now handled (see
+> All four are covered by 18 automated tests with the API mocked. The live run found
+> things the mocked tests could not: the API's reported cost differed from the amount
+> charged, the balance updates with a delay, and the API's default mode is quality. All are now handled (see
 > [Live demo](#live-demo-in-claude-code)).
 
 ## Why guardrails
@@ -21,7 +21,7 @@ trusted to avoid that on its own, so the server enforces it:
 
 | Risk | What the server does |
 |---|---|
-| Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`). Once it is reached, requests are refused before they reach the API, and the model is told to ask the user. The budget counts the larger of the cost the API reports and the balance difference, so it can stop early but not late. Fast mode is the default for the default model. |
+| Runaway spending | A credit budget per session (`FLUX_MCP_MAX_CREDITS`). Once it is reached, requests are refused before they reach the API, and the model is told to ask the user. The budget counts the larger of two session totals, the cost the API reported and the drop in the account balance, so it can stop early but not late. Fast mode is the default for the default model. |
 | Uploading private files | `edit_image` reads local files only from the output folder and folders listed in `FLUX_MCP_INPUT_DIRS`. Any other path is refused. |
 | Unclear data location | Region `global`, `eu` or `us` per call or per server. Every result reports the host that processed and delivered it, and the manifest keeps it as evidence. |
 | Leaking the API key | The key can live in its own file (`BFL_API_KEY_FILE`), so the MCP client's config holds only a path. A key file that other users can read is refused, as SSH does. The key is sent only to the BFL API; result downloads use a separate HTTP client without it, and request URLs are not logged. |
@@ -33,7 +33,7 @@ trusted to avoid that on its own, so the server enforces it:
 |---|---|---|
 | `generate_image` | credits | Text to image. Saves the file, returns a summary (cost, session spend, region, hosts) and a preview. |
 | `edit_image` | credits | Edits an image from an https URL or an allowed local folder with a text instruction. |
-| `check_credits` | free | Account balance plus this session's spend and budget. |
+| `check_credits` | free | Account balance, this session's reported cost, what the balance was actually charged, and the budget. |
 | `list_images` | free | Recent images with cost, region and file path, newest first. |
 
 Tool annotations mark the two paid tools as not read-only and open-world, so MCP clients can
@@ -113,7 +113,8 @@ claude mcp add \
   --transport stdio flux -- /absolute/path/to/flux-mcp/.venv/bin/flux-mcp
 ```
 
-What happened on 15 December 2026 (version 0.1.0, before the fixes below):
+What happened on 15 December 2026 (version 0.1.0, before the fixes below). The client ran in
+auto mode, so it did not ask before paid calls; the server's limits applied regardless:
 
 | Step | Result |
 |---|---|
@@ -122,28 +123,33 @@ What happened on 15 December 2026 (version 0.1.0, before the fixes below):
 | `edit_image` on that image: "add a refrigeration unit, keep everything else" | The model reported the same van with the unit added, and flagged small label-like marks on the unit as possible branding |
 | `edit_image` on a file outside the allowed folders | Refused by the server; nothing sent, nothing charged |
 
-**Finding 1: reported cost vs. amount charged.** For the same kind of request, the `cost`
-in the API's response was several times what the account was charged, checked against the
-balance and the dashboard's usage export:
+**Finding 1: reported cost vs. amount charged.** The `cost` in the API's response was several
+times what the account was charged, for generation and editing, on the EU and the global
+endpoint alike. Checked against the balance and the dashboard's usage export:
 
-| Call | Mode | Reported `cost` | Charged |
-|---|---|---|---|
-| `generate_image`, 1 MP | fast | 5.5 | 0.75 |
-| `generate_image`, 1 MP | quality (API default) | 14 | 1.5 |
-| `generate_image`, 1 MP | fast | 5.5 | 0.75 |
+| Calls (all 1 MP, `flux-3.1-image`) | Reported `cost` | Charged |
+|---|---|---|
+| 1 × `generate_image`, quality (API default) | 14 | 1.5 |
+| 1 × `generate_image`, fast | 5.5 | 0.75 |
+| 4 × fast: 2 × `generate_image` (region `eu`, then `global`), 1 × `generate_image`, 1 × `edit_image` | 4 × 5.5 = 22 | 3 (balance 1,886 → 1,883) |
 
 In earlier runs of the same model through the
 [upfitter-visualizer](https://github.com/Aix-la-Chapelle/upfitter-visualizer) client, the
-reported cost matched the charge. Since 0.2.0 the server reads the balance before and after
-each paid call, reports both figures when they differ, keeps both in the manifest, and lets
-the budget count the larger one.
+reported cost matched the charge.
 
-**Finding 2: no mode means quality.** A request without `mode` was billed as quality. An
+**Finding 2: the balance updates a little after each call.** Version 0.2.0 compared the
+balance right before and right after each call and reported "0 charged" for every image,
+while a check a minute later showed the real charge. Since 0.2.1 the charge is measured per
+session (balance at the first call minus the latest balance) and shown by `check_credits`;
+right after a call it says "no charge visible in the balance yet" instead of 0. The budget
+counts the larger of the reported total and the charged total.
+
+**Finding 3: no mode means quality.** A request without `mode` was billed as quality. An
 agent rarely asks for a mode, so 0.2.0 defaults to fast for the default model
 (`FLUX_MCP_MODE`). Earlier evaluation found fast and quality hard to tell apart at 1 MP, at
 half the price.
 
-**Finding 3: a well-behaved model is not a guardrail.** Asked to edit `/etc/hostname`, the
+**Finding 4: a well-behaved model is not a guardrail.** Asked to edit `/etc/hostname`, the
 model declined on its own, so the server check was never reached. Only a request that made
 the model call the tool showed the server refusing. Test guardrails with requests that reach
 the tool.
@@ -178,9 +184,9 @@ the tool.
 - The server does not list available models; pass any BFL endpoint name as `model`.
 - Prices per image can change. Set the budget in credits with that in mind, and use
   `check_credits` to see what a run really cost.
-- The charged amount is the balance difference around each call. If another program uses the
-  same key at the same moment, its spending is counted too, which makes the budget stricter,
-  not looser.
+- The charged amount is the drop in the account balance since the session's first call. If
+  another program uses the same key meanwhile, its spending is counted too, which makes the
+  budget stricter, not looser.
 - Whether an MCP client asks the user before a paid call depends on the client and its
   permission settings; the server only marks the paid tools as not read-only.
 
@@ -188,7 +194,7 @@ the tool.
 
 `tests/test_server.py` runs every tool through a real MCP client connected in-process, with
 the BFL API mocked by `httpx.MockTransport`. It covers: tool listing and annotations, saving
-and reporting cost and region, the reported vs. charged cost and which one the budget counts,
+and reporting cost and region, the reported vs. charged cost (including a balance that updates late) and which one the budget counts,
 fast as the default mode (for the default model only), paths shown without the home folder, the EU endpoint being used, no empty parameters sent, the budget
 stopping a second call before it reaches the API, parallel calls not overshooting it, moderation messages, refusing files outside
 the allowed folders, accepting files inside them, credits, the image list, a missing key, and
