@@ -1,5 +1,7 @@
 # flux-mcp
 
+[![tests](https://github.com/Aix-la-Chapelle/flux-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/Aix-la-Chapelle/flux-mcp/actions/workflows/tests.yml)
+
 An MCP server that lets AI agents (Claude, Cursor or any other MCP client) generate and edit
 images with the [Black Forest Labs FLUX API](https://docs.bfl.ai), with the guardrails a paid
 API needs when an agent is the one calling it.
@@ -122,6 +124,7 @@ stopping a second call before it reaches the API, parallel calls not overshootin
 the allowed folders, accepting files inside them, credits, the image list, and a missing key.
 `tests/conftest.py` removes `BFL_*` variables from the environment and blocks real network
 access, so the tests cannot spend credits even with a key loaded in your shell.
+GitHub Actions runs them on Python 3.10 to 3.13 for every push, with no secrets configured.
 
 ## License
 
