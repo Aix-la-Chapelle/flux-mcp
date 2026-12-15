@@ -47,6 +47,7 @@ INSTRUCTIONS = """\
 Generates and edits images with the Black Forest Labs FLUX API.
 Every image costs credits, and the session has a credit budget: call check_credits
 before a large batch. Each result reports its cost and the host that processed it.
+Unless the user asks for quality mode, the server uses fast mode for the default model.
 Use region "eu" when the user needs processing in the EU. If a request is blocked by
 content moderation, tell the user and suggest a rephrased prompt; do not retry the
 same prompt. edit_image only reads local files from the folders the user allowed.
@@ -65,12 +66,16 @@ class Settings:
     output_dir: Path = Path("flux-output")
     input_dirs: list[Path] = field(default_factory=list)
     model: str = bfl.DEFAULT_MODEL
+    mode: Mode | None = None  # default mode for the default model; None = the API's default
 
     @classmethod
     def from_env(cls) -> "Settings":
         limit = os.environ.get("FLUX_MCP_MAX_CREDITS", "20").strip()
         dirs = [Path(d).expanduser() for d in os.environ.get("FLUX_MCP_INPUT_DIRS", "").split(os.pathsep) if d]
         region = os.environ.get("BFL_REGION") or None
+        mode = os.environ.get("FLUX_MCP_MODE", "fast").strip().lower()
+        if mode not in ("fast", "quality", "none", ""):
+            raise ValueError(f"FLUX_MCP_MODE must be fast, quality or none, not {mode!r}")
         return cls(
             api_key=_load_api_key(),
             region=region.lower() if region else None,  # type: ignore[arg-type]
@@ -78,7 +83,20 @@ class Settings:
             output_dir=Path(os.environ.get("FLUX_MCP_OUTPUT_DIR", "flux-output")).expanduser(),
             input_dirs=dirs,
             model=os.environ.get("FLUX_MCP_MODEL", bfl.DEFAULT_MODEL),
+            mode=mode if mode in ("fast", "quality") else None,  # type: ignore[arg-type]
         )
+
+
+def _show(path: Path | str) -> str:
+    """A path as shown to the model and the user: the home folder becomes ~.
+
+    Tool results end up in chat transcripts and screenshots, so they should not
+    carry the local user name.
+    """
+    text, home = str(path), str(Path.home())
+    if home not in ("", "/") and (text == home or text.startswith(home + os.sep)):
+        return "~" + text[len(home):]
+    return text
 
 
 def _load_api_key() -> str | None:
@@ -137,12 +155,12 @@ class Service:
         allowed = [self.settings.output_dir.resolve(), *(d.resolve() for d in self.settings.input_dirs)]
         if not any(path.is_relative_to(root) for root in allowed):
             raise ToolError(
-                f"Refused to read {path}: it is outside the allowed folders "
-                f"({', '.join(str(a) for a in allowed)}). Ask the user to add its folder to "
+                f"Refused to read {_show(path)}: it is outside the allowed folders "
+                f"({', '.join(_show(a) for a in allowed)}). Ask the user to add its folder to "
                 "FLUX_MCP_INPUT_DIRS, or pass an https URL."
             )
         if not path.is_file():
-            raise ToolError(f"No such file: {path}")
+            raise ToolError(f"No such file: {_show(path)}")
         return str(path)
 
     # -- the work ---------------------------------------------------------
@@ -156,15 +174,24 @@ class Service:
         self.check_budget()
         model = model or self.settings.model
         region = region or self.settings.region
+        if params.get("mode") is None and self.settings.mode and model == bfl.DEFAULT_MODEL:
+            params["mode"] = self.settings.mode  # other models may not accept "mode"
         with self._factory(region=region, model=model) as client:
+            before = _balance(client)
             started = time.monotonic()
             result = client.generate(prompt, images=images, **params)
+            seconds = round(time.monotonic() - started, 2)
+            after = _balance(client)
         ext = _extension(result.image_bytes)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         path = self.settings.output_dir / f"{stamp}-{_slug(prompt)}{ext}"
         path.write_bytes(result.image_bytes)
-        cost = float(result.cost or 0)
-        self.spent += cost
+        reported = float(result.cost or 0)
+        # What the account was actually charged, from the balance before and after.
+        # In live tests the API's reported cost was several times the amount charged,
+        # so both are kept. The budget counts the larger one: it may stop early, never late.
+        charged = round(before - after, 4) if before is not None and after is not None else None
+        self.spent += max(reported, charged or 0.0)
         record = {
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "tool": tool,
@@ -173,7 +200,8 @@ class Service:
             "params": {k: v for k, v in params.items() if v is not None},
             "file": str(path),
             "cost": result.cost,
-            "seconds": round(time.monotonic() - started, 2),
+            "charged": charged,
+            "seconds": seconds,
             "region": result.region,
             "processed_by": result.polling_host,
             "delivered_by": result.delivery_host,
@@ -186,12 +214,26 @@ class Service:
     def summary(self, record: dict) -> str:
         limit = self.settings.max_credits
         budget = f"{self.spent:g} of {limit:g}" if limit is not None else f"{self.spent:g} (no limit)"
+        cost = f"{record['cost']} credits"
+        charged = record.get("charged")
+        if charged is not None and charged != record["cost"]:
+            cost += f" reported by the API, {charged:g} charged (balance difference)"
+        mode = record["params"].get("mode")
         return (
-            f"Saved {record['file']}\n"
-            f"cost: {record['cost']} credits · session spend: {budget} credits\n"
+            f"Saved {_show(record['file'])}" + (f" ({mode} mode)" if mode else "") + "\n"
+            f"cost: {cost} · session spend: {budget} credits\n"
             f"region: {record['region']} · processed by {record['processed_by']} · "
             f"delivered by {record['delivered_by']} · {record['seconds']} s"
         )
+
+
+def _balance(client: bfl.BFLClient) -> float | None:
+    """The account balance, or None if it cannot be read (the image still counts)."""
+    try:
+        return client.credits()
+    except (bfl.BFLError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        log.warning("Could not read the credit balance: %s", exc)
+        return None
 
 
 def _slug(text: str, n: int = 40) -> str:
@@ -235,7 +277,7 @@ def _explain(exc: Exception) -> ToolError:
 
 
 def create_server(service: Service) -> MCPServer:
-    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.1.0")
+    server = MCPServer(name="flux", instructions=INSTRUCTIONS, version="0.2.0")
     paid = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 
     async def _run(tool: str, prompt: str, preview: bool, **kw: Any) -> list:
@@ -263,7 +305,8 @@ def create_server(service: Service) -> MCPServer:
     ) -> list:
         """Generate an image from a text prompt. Costs credits.
 
-        Leave optional parameters empty to use the model's defaults; parameters differ per
+        For the default model the server uses fast mode unless mode "quality" is passed
+        (configurable with FLUX_MCP_MODE). Leave other optional parameters empty to use the model's defaults; parameters differ per
         model (for example FLUX.2 Klein takes width/height and seed). region "eu" keeps
         processing in EU regions. The image is saved to the output folder.
         """
@@ -316,7 +359,9 @@ def create_server(service: Service) -> MCPServer:
         lines = service.manifest.read_text(encoding="utf-8").splitlines()[-max(1, min(limit, 100)):]
         rows = [json.loads(line) for line in reversed(lines)]
         return "\n".join(
-            f"{r['time']} · {r['tool']} · {r['cost']} credits · {r['region']}/{r['processed_by']} · {r['file']}"
+            f"{r['time']} · {r['tool']} · {r['cost']} credits"
+            + (f" ({r['charged']:g} charged)" if r.get("charged") is not None else "")
+            + f" · {r['region']}/{r['processed_by']} · {_show(r['file'])}"
             for r in rows
         )
 

@@ -18,9 +18,11 @@ JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
 class FakeBFL:
     """Mock of the BFL API: submit, poll (on a regional host), download, credits."""
 
-    def __init__(self, status: str = "Ready", cost: float = 0.75):
+    def __init__(self, status: str = "Ready", cost: float = 0.75, charge: float | None = None):
         self.status = status
-        self.cost = cost
+        self.cost = cost  # what the submit response reports
+        self.charge = cost if charge is None else charge  # what the balance really loses
+        self.balance = 123.5
         self.bodies: list[dict] = []
         self.hosts: list[str] = []
 
@@ -29,6 +31,7 @@ class FakeBFL:
         path = request.url.path
         if request.method == "POST" and path.startswith("/v1/"):
             self.bodies.append(json.loads(request.content))
+            self.balance -= self.charge
             return httpx.Response(200, json={
                 "id": "t1", "cost": self.cost,
                 "polling_url": "https://api.eu9.bfl.ai/v1/get_result?id=t1",
@@ -41,7 +44,7 @@ class FakeBFL:
             assert "x-key" not in request.headers  # the key never goes to the delivery host
             return httpx.Response(200, content=JPEG)
         if path == "/v1/credits":
-            return httpx.Response(200, json={"credits": 123.5})
+            return httpx.Response(200, json={"credits": self.balance})
         return httpx.Response(404)
 
 
@@ -141,7 +144,7 @@ async def test_check_credits_and_list_images(tmp_path):
         await client.call_tool("generate_image", {"prompt": "a lamp"})
         credits = await client.call_tool("check_credits", {})
         listing = await client.call_tool("list_images", {})
-    assert "123.5 credits left" in credits.content[0].text
+    assert "122.75 credits left" in credits.content[0].text  # 123.5 minus the 0.75 image
     assert "0.75 spent, budget 10" in credits.content[0].text
     assert "generate_image" in listing.content[0].text and "a-lamp" in listing.content[0].text
 
@@ -192,3 +195,70 @@ def test_missing_key_file_and_env_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv("BFL_API_KEY_FILE")
     monkeypatch.setenv("BFL_API_KEY", "key-from-env")
     assert Settings.from_env().api_key == "key-from-env"
+
+
+# -- added after the first live demo in a real MCP client ----------------------------------
+
+
+@pytest.mark.anyio
+async def test_reports_charged_cost_when_it_differs_from_reported(tmp_path):
+    # Seen live: the API reported 14 credits for an image that cost 1.5 on the account.
+    fake = FakeBFL(cost=14.0, charge=1.5)
+    server, service = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        result = await client.call_tool("generate_image", {"prompt": "van"})
+    text = result.content[0].text
+    assert "14.0 credits reported by the API, 1.5 charged (balance difference)" in text
+    record = json.loads(service.manifest.read_text().splitlines()[0])
+    assert record["cost"] == 14.0 and record["charged"] == 1.5
+    assert service.spent == 14.0  # the budget counts the larger figure: early, never late
+
+
+@pytest.mark.anyio
+async def test_budget_counts_charge_when_it_is_higher(tmp_path):
+    fake = FakeBFL(cost=0.5, charge=2.0)
+    server, service = make_server(tmp_path, fake)
+    async with Client(server) as client:
+        await client.call_tool("generate_image", {"prompt": "van"})
+    assert service.spent == 2.0
+
+
+@pytest.mark.anyio
+async def test_default_mode_applies_only_to_default_model(tmp_path):
+    fake = FakeBFL()
+    server, _ = make_server(tmp_path, fake, mode="fast")
+    async with Client(server) as client:
+        await client.call_tool("generate_image", {"prompt": "a"})
+        await client.call_tool("generate_image", {"prompt": "b", "mode": "quality"})
+        await client.call_tool("generate_image", {"prompt": "c", "model": "flux-2-klein-9b"})
+    assert fake.bodies[0]["mode"] == "fast"
+    assert fake.bodies[1]["mode"] == "quality"  # an explicit choice wins
+    assert "mode" not in fake.bodies[2]  # other models may reject the parameter
+
+
+def test_mode_setting_from_env(monkeypatch):
+    assert Settings.from_env().mode == "fast"
+    monkeypatch.setenv("FLUX_MCP_MODE", "none")
+    assert Settings.from_env().mode is None
+    monkeypatch.setenv("FLUX_MCP_MODE", "quality")
+    assert Settings.from_env().mode == "quality"
+    monkeypatch.setenv("FLUX_MCP_MODE", "turbo")
+    with pytest.raises(ValueError):
+        Settings.from_env()
+
+
+@pytest.mark.anyio
+async def test_paths_shown_without_home_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    outside = tmp_path / "private" / "van.jpg"
+    outside.parent.mkdir()
+    outside.write_bytes(JPEG)
+    server, _ = make_server(tmp_path, FakeBFL())
+    async with Client(server) as client:
+        made = await client.call_tool("generate_image", {"prompt": "van"})
+        refused = await client.call_tool("edit_image", {"prompt": "blue", "image": str(outside)})
+        listed = await client.call_tool("list_images", {})
+    for text in (made.content[0].text, refused.content[0].text, listed.content[0].text):
+        assert str(tmp_path) not in text
+    assert made.content[0].text.startswith("Saved ~/out/")
+    assert "~/private/van.jpg" in refused.content[0].text
