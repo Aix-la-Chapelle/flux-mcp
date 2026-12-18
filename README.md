@@ -6,7 +6,7 @@ Lets AI agents make images without surprise bills or leaked files. It is an MCP 
 Claude, Cursor or any other MCP client to the [Black Forest Labs FLUX API](https://docs.bfl.ai), and
 puts a budget, size limits and file access rules between the agent and your money and data.
 
-*One of three projects with one idea: AI does the work, code sets the limits, a person decides, and I measure whether it works. [1. Make it useful](https://github.com/Aix-la-Chapelle/upfitter-visualizer) · **2. Make it safe** · [3. Make it allowed](https://github.com/Aix-la-Chapelle/ai-act-gdpr-check)*
+*One of three projects with one idea: AI does the work, code sets the limits, a person decides, and I measure whether it works. [1. Make it useful (upfitter-visualizer)](https://github.com/Aix-la-Chapelle/upfitter-visualizer) · **2. Make it safe (flux-mcp)** · [3. Make it allowed (ai-act-gdpr-check)](https://github.com/Aix-la-Chapelle/ai-act-gdpr-check)*
 
 > **Status (0.4.0):** `check_credits`, `generate_image` and `edit_image` ran live in Claude
 > Code (2.1.347, Linux) against the BFL API on 15 December 2026, with version 0.1.0;
