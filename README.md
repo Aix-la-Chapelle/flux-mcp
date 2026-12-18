@@ -267,6 +267,12 @@ in the live runs; they test this code, not the API.
 GitHub Actions runs the tests on Python 3.10 to 3.13 for every push, with no secrets
 configured.
 
+## Disclaimer
+
+Personal project, not affiliated with or endorsed by Black Forest Labs. FLUX and other names belong to
+their owners. The limits reduce the risk of unwanted costs and uploads but cannot rule it out (see
+[Limitations](#limitations)), so keep an eye on your account. Prices and API behaviour can change.
+
 ## License
 
 MIT
